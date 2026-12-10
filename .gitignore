@@ -21,10 +21,13 @@ venv/
 backups/
 backup_*.db
 
-# Railway CLI deployments only need the secrets/Python/build ignores.
-# The sibling folder names below belong to the parent project, not here.
+# Local upload staging folder (build artifact, not for the repo)
 AVAL_Bot_upload/
 
+# Railway deployment package lives separately in its own repository
+aval-bot-railway/
+AVAL_Bot_v1.1/
+AVAL_Bot_v1.1.zip
 
 # Local tools and OS files
 .vscode/

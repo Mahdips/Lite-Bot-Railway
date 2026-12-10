@@ -1,34 +1,47 @@
-FROM python:3.11-slim
+# syntax=docker/dockerfile:1
+# Lite — Railway (and any single-process container platform) image.
+#
+# Railway gives a service ONE public port and runs ONE process. Lite runs the
+# Telegram polling and the FastAPI web panel in that single process
+# (WEB_WITH_BOT=1, no systemd), so nothing else is needed here.
+#
+# The image is built from the project folder as-is: bot.py, admin_control.py,
+# requirements.txt. No secrets are baked in — BOT_TOKEN, ADMIN_IDS and
+# WEB_ADMIN_PASSWORD are set as Railway variables and read at runtime.
+FROM python:3.12-slim
 
-# Railway allocates ONE public port and ONE process per service.
-# The app runs Telegram polling + the FastAPI web panel in a single
-# event loop (WEB_WITH_BOT=1), so no supervisor or systemd is needed.
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    WEB_HOST=0.0.0.0 \
+    WEB_WITH_BOT=1 \
+    WEB_ONLY=0 \
+    DATABASE_FILE=/app/data/bot.db
+
 WORKDIR /app
 
+# Dependencies first: this layer is cached and only rebuilds when
+# requirements.txt changes, not on every code edit.
 COPY requirements.txt ./
-RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir -r requirements.txt
+RUN pip install --upgrade pip && pip install -r requirements.txt
 
+# The whole application is these files. tests/ is not needed to run and is
+# left out by .dockerignore.
 COPY bot.py admin_control.py ./
-COPY tests ./tests
 
-# Railway injects PORT at runtime; bot.py reads WEB_PORT.
-# The entrypoint maps Railway's PORT to WEB_PORT so a redeploy never
-# picks a mismatched port. Default 8090 for local docker runs.
-#
-# The persistent volume must be mounted at /app/data in the Railway
-# dashboard (Settings > Volumes). DATABASE_FILE points at it so
-# SQLite survives every redeploy.
-ENV WEB_HOST=0.0.0.0
-ENV DATABASE_FILE=/app/data/bot.db
-
-# Make sure the data dir exists even before the volume is mounted,
-# so the first boot can create the database there.
+# Railway mounts the persistent volume at /app/data. Create it in the image
+# too so the very first boot (before a volume is attached) still starts.
 RUN mkdir -p /app/data
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD python -c "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/' % os.getenv('WEB_PORT','8090'), timeout=4)" || exit 1
-
+# Railway injects PORT at runtime; bot.py reads WEB_PORT. Mapping it here
+# means a changed port in the dashboard can never disagree with the app.
+# WEB_PORT stays overridable for a plain `docker run -p 8090:8090`.
 EXPOSE 8090
 
-CMD ["sh", "-c", "WEB_PORT=${PORT:-8090} python bot.py"]
+# Liveness for Railway's health check: the panel's login page answers as
+# soon as the process is up, before Telegram has finished connecting.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD python -c "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/admin' % os.environ.get('WEB_PORT','8090'), timeout=4)" || exit 1
+
+CMD ["sh", "-c", "WEB_PORT=${PORT:-8090} exec python bot.py"]

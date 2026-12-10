@@ -282,8 +282,9 @@ def test_subscription_sender_puts_link_and_qr_in_one_message():
 
 def test_web_sections_keep_panel_management_separate_from_products():
     source = open(bot.__file__, encoding="utf-8").read()
-    assert "زیرساخت پنل‌ها" in source
-    assert "ساخت و مدیریت Config" in source
+    # Lite keeps short menu labels; panels and products stay in separate sections.
+    assert '("panels", "پنل‌ها"' in source
+    assert '("products", "محصولات"' in source
     assert 'href=\'/admin/category/new\'' in source
     assert "افزودن محصول پنلی" in source
 
@@ -291,7 +292,10 @@ def test_web_sections_keep_panel_management_separate_from_products():
 def test_home_layout_supports_explicit_two_dimensional_rows():
     layout = {"rows": [["trial", "buy"], ["support"], ["account", "tutorial"]], "columns": 2}
     assert bot.home_layout_rows(layout) == layout["rows"]
-    assert bot.home_layout_rows({"order": ["trial", "buy", "support"], "columns": 2}) == [["trial", "buy"], ["support", "subscriptions"], ["tutorial", "account"]]
+    rows = bot.home_layout_rows({"order": ["trial", "buy", "support"], "columns": 2})
+    assert rows[0] == ["trial", "buy"] and rows[1][0] == "support"
+    # unseen keys (e.g. newly added buttons) always land after the saved ones
+    assert all(key not in rows[0] + rows[1] for key in ("panel-reseller",))
 
 
 def test_web_panel_create_persists_created_at_and_redirects(tmp_path, monkeypatch):

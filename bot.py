@@ -1,8 +1,10 @@
 import os
 import html
 import asyncio
+from contextlib import asynccontextmanager
 import sqlite3
 import json
+import math
 import time
 import re
 import secrets
@@ -11,6 +13,7 @@ import hmac
 import hashlib
 import socket
 import subprocess
+import weakref
 # System service operations are delegated to the fixed helper; no arbitrary commands are accepted.
 from urllib.parse import quote, urlsplit, urlunsplit
 from io import BytesIO
@@ -30,6 +33,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import CommandStart, Command
 from aiogram.types import (
+    BotCommand,
     Message,
     CallbackQuery,
     KeyboardButton,
@@ -43,10 +47,16 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
 from fastapi import FastAPI, Request, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse
-from jinja2 import Template
+from jinja2 import Environment
 from aiogram.fsm.storage.memory import MemoryStorage
 
-from admin_control import build_service_command, update_env_file, validate_config_updates, SERVICE_NAMES
+from admin_control import (
+    SERVICE_NAMES,
+    build_service_command,
+    update_env_file,
+    validate_config_updates,
+    validate_gateway_card,
+)
 
 BASE_DIR = Path(__file__).parent
 # On Railway the /app tree is rebuilt on every redeploy, so persisted settings
@@ -57,85 +67,169 @@ _persist_dir = Path(os.getenv("DATABASE_FILE", str(BASE_DIR / "bot.db"))).parent
 ENV_FILE = (_persist_dir / ".env") if os.getenv("DATABASE_FILE") else (BASE_DIR / ".env")
 load_dotenv(ENV_FILE)
 
-app = FastAPI(title="AVAL BOT Admin")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    init_database()
+    yield
 
-WEB_SESSION_COOKIE = "aval_web_session"
+
+app = FastAPI(title="Lite Admin", lifespan=_lifespan)
+
+
+@app.middleware("http")
+async def no_cache_for_admin_pages(request, call_next):
+    """Admin pages are rendered per request and change with every setting: a
+    browser must never show a stored copy after an update. Only HTML pages are
+    marked; downloads (backups) and redirects keep their normal handling."""
+    response = await call_next(request)
+    if response.headers.get("content-type", "").startswith("text/html"):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+    return response
+
+WEB_SESSION_COOKIE = "lite_web_session"
 WEB_SESSIONS = {}
+
+# Failed login attempts are throttled per client IP: after
+# LOGIN_MAX_ATTEMPTS failures the IP waits LOGIN_LOCKOUT_SECONDS, even with
+# the correct password.
+LOGIN_MAX_ATTEMPTS = 5
+LOGIN_LOCKOUT_SECONDS = 300
+_LOGIN_ATTEMPTS: dict[str, list[float]] = {}
+
+
+def _login_blocked(client_ip: str) -> bool:
+    now = time.time()
+    attempts = [t for t in _LOGIN_ATTEMPTS.get(client_ip, []) if now - t < LOGIN_LOCKOUT_SECONDS]
+    _LOGIN_ATTEMPTS[client_ip] = attempts
+    return len(attempts) >= LOGIN_MAX_ATTEMPTS
+
+
+def _record_failed_login(client_ip: str) -> None:
+    _LOGIN_ATTEMPTS.setdefault(client_ip, []).append(time.time())
+
+
+def _client_ip(request) -> str:
+    forwarded = request.headers.get("x-forwarded-for")
+    return (forwarded.split(",")[0].strip() if forwarded else None) or (request.client.host if request.client else "unknown")
 WEB_SESSION_TTL = 60 * 60 * 8
 
-WEB_ADMIN_CSS = r"""
-@import url('https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;600;700;800&display=swap');
-:root{--bg:#0a0d14;--bg-glow-a:#2947ff33;--bg-glow-b:#17d9c433;--glass:rgba(255,255,255,.045);--glass-strong:rgba(255,255,255,.075);--glass-border:rgba(255,255,255,.09);--glass-border-2:rgba(255,255,255,.14);--text:#eef1fb;--muted:#8992ad;--muted-2:#666f8c;--accent:#7c9eff;--accent-2:#3ddbc0;--accent-ink:#071022;--danger:#ff6b7b;--danger-ink:#2a0810;--warn:#ffb454;--radius-lg:20px;--radius-md:14px;--radius-sm:10px;--shadow-glass:0 20px 60px -20px rgba(0,0,0,.65);--blur:blur(22px);--font:'Vazirmatn',Tahoma,'Segoe UI',sans-serif}
-*{box-sizing:border-box}html{color-scheme:dark}body{margin:0;min-height:100vh;font-family:var(--font);color:var(--text);background:radial-gradient(1100px 620px at 8% -8%,var(--bg-glow-a),transparent 55%),radial-gradient(900px 520px at 108% 12%,var(--bg-glow-b),transparent 50%),var(--bg);background-attachment:fixed;-webkit-font-smoothing:antialiased}
-::selection{background:var(--accent);color:var(--accent-ink)}a{color:inherit}button{font-family:inherit}
-::-webkit-scrollbar{width:10px;height:10px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:rgba(255,255,255,.12);border-radius:99px}::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.2)}
-:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
+# Every admin-panel template renders through this environment: jinja2.Template
+# does not autoescape, and panel/category/product names and Telegram names are
+# attacker-controlled (a Telegram user's first_name is stored on /start).
+_JINJA = Environment(autoescape=True)
+
+WEB_ADMIN_CSS = r""":root{--bg:#f6f7f9;--surface:#fff;--line:#e6e8ec;--line-2:#d5d9df;--text:#16181d;--muted:#667085;--muted-2:#98a2b3;--accent:#2563eb;--accent-soft:#eff4ff;--ok:#12805c;--ok-soft:#e8f6f0;--danger:#c4323f;--danger-soft:#fdecee;--warn:#b45309;--radius:10px;--font:'Vazirmatn',Tahoma,'Segoe UI',sans-serif}
+*{box-sizing:border-box}html{color-scheme:light}body{margin:0;min-height:100vh;font-family:var(--font);color:var(--text);background:var(--bg);font-size:14px;line-height:1.7;-webkit-font-smoothing:antialiased}
+::selection{background:var(--accent);color:#fff}a{color:var(--accent);text-decoration:none}button{font-family:inherit;color:var(--text);background:none}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .shell{display:flex;min-height:100vh}
-.side{width:272px;flex-shrink:0;padding:24px 16px;position:sticky;top:0;height:100vh;border-left:1px solid var(--glass-border);background:linear-gradient(180deg,rgba(255,255,255,.05),rgba(255,255,255,.015));backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur);display:flex;flex-direction:column;z-index:20}
-.brand{display:flex;align-items:center;gap:10px;padding:6px 10px 26px;font-size:19px;font-weight:800;letter-spacing:.2px}
-.brand .mark{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;background:linear-gradient(145deg,var(--accent),var(--accent-2));color:var(--accent-ink);font-size:16px;font-weight:800;box-shadow:0 8px 20px -6px rgba(124,158,255,.6)}
-.brand span{color:var(--muted);font-weight:600;font-size:12px;display:block;margin-top:1px}
-.nav-label{color:var(--muted-2);font-size:11px;font-weight:600;margin:18px 12px 8px;letter-spacing:.3px}
-nav.main-nav{display:flex;flex-direction:column;gap:3px}
-nav.main-nav a{display:flex;align-items:center;gap:12px;padding:11px 13px;border-radius:var(--radius-sm);color:var(--muted);text-decoration:none;font-size:14px;font-weight:500;transition:background .15s ease,color .15s ease,transform .15s ease;position:relative}
-nav.main-nav a .ic{width:18px;text-align:center;font-size:15px;opacity:.85}
-nav.main-nav a:hover{background:var(--glass-strong);color:var(--text)}
-nav.main-nav a.active{background:linear-gradient(90deg,rgba(124,158,255,.16),rgba(61,219,192,.08));color:var(--text);box-shadow:inset 3px 0 0 var(--accent)}
-nav.main-nav a.logout{color:var(--danger);margin-top:14px}nav.main-nav a.logout:hover{background:rgba(255,107,123,.1)}
-.side-foot{margin-top:auto;padding:14px 10px 4px;font-size:11px;color:var(--muted-2)}
+.side{width:232px;flex-shrink:0;padding:20px 12px;position:sticky;top:0;height:100vh;border-left:1px solid var(--line);background:var(--surface);display:flex;flex-direction:column;z-index:20}
+.brand{display:flex;align-items:center;gap:10px;padding:6px 10px 20px;font-size:17px;font-weight:700}
+.brand .mark{width:30px;height:30px;border-radius:8px;display:block}
+.brand span{color:var(--muted);font-weight:400;font-size:12px;display:block}
+.nav-label{color:var(--muted-2);font-size:11px;font-weight:600;margin:10px 12px 6px}
+nav.main-nav{display:flex;flex-direction:column;gap:2px}
+nav.main-nav a{display:flex;align-items:center;gap:11px;padding:9px 12px;border-radius:8px;color:var(--muted);font-size:13.5px;font-weight:500;transition:background .12s,color .12s}
+nav.main-nav a .ic{width:18px;text-align:center;font-size:14px;opacity:.8}
+nav.main-nav a:hover{background:var(--bg);color:var(--text)}
+nav.main-nav a.active{background:var(--accent-soft);color:var(--accent);font-weight:600}
+nav.main-nav a.logout{color:var(--danger);margin-top:12px}nav.main-nav a.logout:hover{background:var(--danger-soft)}
+.theme-switch{display:inline-flex;border:1px solid var(--line-2);border-radius:99px;padding:2px;gap:2px;text-decoration:none}
+.theme-option{padding:5px 11px;border-radius:99px;font-size:11.5px;color:var(--muted);font-weight:600}
+body.dark .theme-option[data-theme-option="dark"],body:not(.dark) .theme-option[data-theme-option="light"]{background:var(--accent);color:#fff}
+nav.main-nav .logout-form{margin-top:12px}nav.main-nav button.logout{display:flex;align-items:center;gap:11px;width:100%;padding:9px 12px;border-radius:8px;background:none;border:0;color:var(--danger);font-size:13.5px;font-weight:500;cursor:pointer;font-family:inherit}nav.main-nav button.logout:hover{background:var(--danger-soft)}
+.side-foot{margin-top:auto;padding:12px 10px 2px;font-size:11px;color:var(--muted-2)}
 .mobile-bar{display:none}
-.main{flex:1;min-width:0;padding:30px 34px 60px;max-width:1500px}
-.top{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:26px;flex-wrap:wrap}
-.top h1{margin:0;font-size:25px;font-weight:800;letter-spacing:-.2px}.top .crumb{font-size:12.5px;color:var(--muted-2);margin-top:4px}
-.user-chip{display:flex;align-items:center;gap:10px;padding:8px 14px 8px 8px;border-radius:99px;background:var(--glass);border:1px solid var(--glass-border);font-size:12.5px;color:var(--muted)}
-.user-chip .dot{width:8px;height:8px;border-radius:50%;background:var(--accent-2);box-shadow:0 0 0 4px rgba(61,219,192,.15)}
-.user-chip .avatar{width:26px;height:26px;border-radius:50%;background:linear-gradient(145deg,var(--accent),var(--accent-2));display:grid;place-items:center;font-size:12px;color:var(--accent-ink);font-weight:800}
-.flash{display:flex;align-items:center;gap:10px;background:rgba(61,219,192,.1);border:1px solid rgba(61,219,192,.28);color:#bdf5ea;padding:13px 16px;border-radius:var(--radius-sm);margin-bottom:18px;font-size:13.5px}
-.flash:before{content:"✓";font-weight:800}.flash.err{background:rgba(255,107,123,.1);border-color:rgba(255,107,123,.3);color:#ffd6db}.flash.err:before{content:"!"}
-.card{background:var(--glass);border:1px solid var(--glass-border);border-radius:var(--radius-lg);padding:22px 22px 24px;margin-bottom:18px;backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur);box-shadow:var(--shadow-glass)}
-.card h2{margin:0 0 6px;font-size:17px;font-weight:700}.card .muted{margin:0 0 16px}.muted{color:var(--muted);font-size:13px;line-height:1.8}
-.grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:20px}
-.stat{position:relative;overflow:hidden;background:var(--glass);border:1px solid var(--glass-border);border-radius:var(--radius-md);padding:18px 19px;backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur)}
-.stat .ic{width:32px;height:32px;border-radius:9px;display:grid;place-items:center;background:rgba(124,158,255,.14);color:var(--accent);font-size:15px;margin-bottom:14px}
-.stat small{color:var(--muted);font-size:12px}.stat b{display:block;margin-top:8px;font-size:26px;font-weight:800}
-.quick{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
-.quick a{display:flex;align-items:center;gap:10px;padding:15px 16px;border-radius:var(--radius-md);text-decoration:none;color:var(--text);background:var(--glass);border:1px solid var(--glass-border);font-size:13.5px;font-weight:600;transition:border-color .15s ease,transform .15s ease,background .15s ease}
-.quick a:hover{border-color:var(--glass-border-2);background:var(--glass-strong);transform:translateY(-1px)}
-.table-wrap{overflow:auto;border:1px solid var(--glass-border);border-radius:var(--radius-md)}
-table{width:100%;border-collapse:collapse;min-width:680px}th,td{text-align:right;padding:13px 14px;font-size:13px;border-bottom:1px solid rgba(255,255,255,.06)}
-tr:last-child td{border-bottom:0}th{color:var(--muted);font-weight:600;font-size:12px;background:rgba(255,255,255,.03);position:sticky;top:0}
-tbody tr{transition:background .12s ease}tbody tr:hover{background:rgba(255,255,255,.03)}
-.badge{display:inline-flex;align-items:center;gap:6px;padding:5px 11px;border-radius:99px;font-size:11.5px;font-weight:600;background:rgba(61,219,192,.14);color:#8ff2e0}
-.badge:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}.badge.off{background:rgba(255,107,123,.12);color:#ffb3bd}
-.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;border:0;border-radius:var(--radius-sm);padding:10px 17px;min-height:42px;background:linear-gradient(135deg,var(--accent),#6f8dff);color:var(--accent-ink);font-weight:700;font-size:13.5px;text-decoration:none;cursor:pointer;transition:filter .15s ease,transform .15s ease,box-shadow .15s ease;box-shadow:0 10px 24px -10px rgba(124,158,255,.55)}
-.btn:hover{filter:brightness(1.07);transform:translateY(-1px)}.btn:active{transform:translateY(0)}
-.btn.secondary{background:var(--glass-strong);color:var(--text);box-shadow:none;border:1px solid var(--glass-border-2)}.btn.secondary:hover{background:rgba(255,255,255,.11)}
-.btn.danger{background:linear-gradient(135deg,var(--danger),#ff8a95);color:var(--danger-ink);box-shadow:0 10px 24px -10px rgba(255,107,123,.5)}
-.btn.ghost{background:transparent;color:var(--muted);box-shadow:none;border:1px dashed var(--glass-border-2)}.btn.block{width:100%}.btn[disabled]{opacity:.5;cursor:not-allowed;transform:none}
-.actions{display:flex;gap:9px;flex-wrap:wrap}
-form.form-grid{display:grid;gap:15px;max-width:640px}
-label{display:block;font-size:12.5px;color:var(--muted);font-weight:600;margin-bottom:7px}.field{display:flex;flex-direction:column}
-input,select,textarea{width:100%;background:rgba(255,255,255,.035);color:var(--text);border:1px solid var(--glass-border-2);padding:12px 13px;border-radius:var(--radius-sm);font-size:13.5px;font-family:inherit;outline:none;transition:border-color .15s ease,box-shadow .15s ease,background .15s ease}
-input::placeholder{color:var(--muted-2)}input:focus,select:focus,textarea:focus{border-color:var(--accent);background:rgba(124,158,255,.06);box-shadow:0 0 0 3px rgba(124,158,255,.16)}select{cursor:pointer}
-.hint{font-size:11.5px;color:var(--muted-2);margin-top:6px}.form-actions{display:flex;gap:10px;margin-top:4px}
-.empty{color:var(--muted);padding:34px 10px;text-align:center;font-size:13.5px;display:flex;flex-direction:column;align-items:center;gap:8px}.empty .ic{font-size:26px;opacity:.6}
-pre{background:rgba(0,0,0,.28);border:1px solid var(--glass-border);padding:16px;border-radius:var(--radius-sm);line-height:2;color:#c4d0ee;overflow:auto;font-size:12.5px}
-.layout-list{display:flex;flex-direction:column;gap:12px;margin-bottom:16px}.layout-row{display:flex;align-items:center;gap:8px;min-height:64px;padding:10px;border:1px dashed var(--glass-border-2);border-radius:var(--radius-sm);background:rgba(255,255,255,.02);flex-wrap:wrap}.row-label{width:72px;color:var(--muted);font-size:11px;font-weight:700}.layout-btn{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:13px 15px;border-radius:var(--radius-sm);background:var(--glass);border:1px solid var(--glass-border-2);color:var(--text);font-size:13.5px;font-weight:600;cursor:grab;user-select:none;transition:transform .18s ease,opacity .18s ease,border-color .15s ease}.layout-btn:active{cursor:grabbing}.layout-btn.dragging{opacity:.45}.layout-btn span.handle{color:var(--muted-2);font-size:15px}
-.modal-overlay{position:fixed;inset:0;background:rgba(6,8,14,.6);backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);display:none;align-items:center;justify-content:center;z-index:100;opacity:0;transition:opacity .18s ease}
+.main{flex:1;min-width:0;padding:26px 30px 50px;max-width:1280px}
+.top{display:flex;justify-content:space-between;align-items:center;gap:14px;margin-bottom:20px;flex-wrap:wrap}
+.top h1{margin:0;font-size:20px;font-weight:700}.top .crumb{font-size:12px;color:var(--muted-2);margin-top:2px}
+.user-chip{display:flex;align-items:center;gap:8px;padding:6px 12px;border-radius:99px;background:var(--surface);border:1px solid var(--line);font-size:12px;color:var(--muted)}
+.user-chip .dot{width:7px;height:7px;border-radius:50%;background:var(--ok)}
+.user-chip .avatar{width:24px;height:24px;border-radius:50%;background:var(--text);display:grid;place-items:center;font-size:11px;color:#fff;font-weight:700}
+.flash{display:flex;align-items:center;gap:9px;background:var(--ok-soft);border:1px solid #bfe5d6;color:var(--ok);padding:11px 14px;border-radius:var(--radius);margin-bottom:16px;font-size:13px}
+.flash:before{content:"✓";font-weight:700}.flash.err{background:var(--danger-soft);border-color:#f5c2c8;color:var(--danger)}.flash.err:before{content:"!"}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:20px 22px 22px;margin-bottom:16px}
+.card h2{margin:0 0 6px;font-size:15px;font-weight:700}.card .muted{margin:0 0 14px}.muted{color:var(--muted);font-size:13px}
+.grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:18px}
+.stat{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px}
+.stat .ic{width:28px;height:28px;border-radius:7px;display:grid;place-items:center;background:var(--accent-soft);font-size:13px;margin-bottom:10px}
+.stat small{color:var(--muted);font-size:12px}.stat b{display:block;margin-top:4px;font-size:24px;font-weight:700}
+.quick{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.quick a{display:flex;align-items:center;gap:10px;padding:13px 15px;border-radius:var(--radius);color:var(--text);background:var(--surface);border:1px solid var(--line);font-size:13px;font-weight:600;transition:border-color .12s,background .12s}
+.quick a:hover{border-color:var(--line-2);background:var(--bg)}
+.table-wrap{overflow:auto;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface)}
+table{width:100%;border-collapse:collapse;min-width:640px}th,td{text-align:right;padding:10px 14px;font-size:13px;border-bottom:1px solid var(--line);vertical-align:middle}
+tr:last-child td{border-bottom:0}th{color:var(--muted);font-weight:600;font-size:12px;background:var(--bg);white-space:nowrap}
+tbody tr:hover{background:#fafbfc}
+.badge{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:99px;font-size:11.5px;font-weight:600;background:var(--ok-soft);color:var(--ok);white-space:nowrap}
+.badge:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}.badge.off{background:var(--danger-soft);color:var(--danger)}.badge.info{background:var(--accent-soft);color:var(--accent)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--accent);border-radius:8px;padding:8px 14px;min-height:36px;background:var(--accent);color:#fff;font-weight:600;font-size:13px;text-decoration:none;cursor:pointer;transition:filter .12s;white-space:nowrap}
+.btn:hover{filter:brightness(.94)}.btn:disabled,.btn[disabled]{opacity:.5;cursor:not-allowed}
+.btn.secondary{background:var(--surface);color:var(--text);border-color:var(--line-2)}.btn.secondary:hover{background:var(--bg);filter:none}
+.btn.danger,.btn.btn-danger{background:var(--surface);color:var(--danger);border-color:#f0c2c8}.btn.danger:hover,.btn.btn-danger:hover{background:var(--danger-soft);filter:none}
+.btn.ghost{background:transparent;color:var(--muted);border:1px dashed var(--line-2)}.btn.block{width:100%}
+.actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+form.form-grid{display:grid;gap:14px;max-width:560px}
+label{display:block;font-size:12.5px;color:var(--muted);font-weight:600;margin-bottom:6px}.field{display:flex;flex-direction:column}
+input,select,textarea{width:100%;background:var(--surface);color:var(--text);border:1px solid var(--line-2);padding:9px 12px;border-radius:8px;font-size:13.5px;font-family:inherit;outline:none;transition:border-color .12s,box-shadow .12s}
+input::placeholder{color:var(--muted-2)}input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}select{cursor:pointer}
+.hint{font-size:11.5px;color:var(--muted-2);margin-top:5px}.form-actions{display:flex;gap:8px;margin-top:4px}
+.empty{color:var(--muted);padding:30px 10px;text-align:center;font-size:13px;display:flex;flex-direction:column;align-items:center;gap:6px}.empty .ic{font-size:24px;opacity:.5}
+pre{background:var(--bg);border:1px solid var(--line);padding:14px;border-radius:8px;line-height:1.9;overflow:auto;font-size:12.5px}
+code{font-size:12.5px;background:var(--bg);padding:2px 6px;border-radius:5px}
+.note{margin-top:12px;color:var(--muted);font-size:12.5px}
+.layout-list{display:flex;flex-direction:column;gap:10px;margin-bottom:14px}.layout-row{display:flex;align-items:center;gap:8px;min-height:58px;padding:8px;border:1px dashed var(--line-2);border-radius:8px;flex-wrap:wrap}.row-label{width:64px;color:var(--muted);font-size:11px;font-weight:700}
+.layout-btn{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;border:1px solid var(--line-2);border-radius:8px;background:var(--surface);cursor:grab;font-size:13px}.layout-btn .handle{color:var(--muted-2)}.layout-btn.dragging{opacity:.5}
+.modal-overlay{position:fixed;inset:0;background:rgba(22,24,29,.45);display:none;align-items:center;justify-content:center;z-index:100;opacity:0;transition:opacity .15s}
 .modal-overlay.show{display:flex;opacity:1}
-.modal{width:min(380px,92vw);background:linear-gradient(160deg,rgba(20,24,36,.96),rgba(14,17,26,.96));border:1px solid var(--glass-border-2);border-radius:var(--radius-lg);padding:24px;box-shadow:0 30px 80px -20px rgba(0,0,0,.7);transform:translateY(10px) scale(.98);transition:transform .18s ease}
-.modal-overlay.show .modal{transform:translateY(0) scale(1)}
-.modal .m-ic{width:44px;height:44px;border-radius:12px;display:grid;place-items:center;background:rgba(255,107,123,.14);color:var(--danger);font-size:19px;margin-bottom:14px}
-.modal h3{margin:0 0 8px;font-size:16px}.modal p{margin:0 0 20px;font-size:13px;color:var(--muted);line-height:1.8}
-.modal .m-actions{display:flex;gap:10px}.modal .m-actions .btn{flex:1}
-.toast-stack{position:fixed;bottom:22px;left:22px;z-index:200;display:flex;flex-direction:column;gap:10px;max-width:340px}
-.toast{display:flex;align-items:flex-start;gap:10px;padding:13px 15px;border-radius:var(--radius-sm);background:linear-gradient(160deg,rgba(24,28,40,.96),rgba(16,19,28,.96));border:1px solid var(--glass-border-2);box-shadow:0 18px 46px -14px rgba(0,0,0,.6);font-size:13px;color:var(--text);transform:translateX(-120%);opacity:0;transition:transform .28s cubic-bezier(.2,.9,.3,1.2),opacity .2s ease}
-.toast.show{transform:translateX(0);opacity:1}.toast .t-ic{font-size:15px;margin-top:1px}.toast.success .t-ic{color:var(--accent-2)}.toast.error .t-ic{color:var(--danger)}
-.toast .t-close{margin-right:auto;cursor:pointer;color:var(--muted-2);background:none;border:0;font-size:14px}
+.modal{width:min(360px,92vw);background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:22px;box-shadow:0 20px 50px -20px rgba(0,0,0,.35);transform:translateY(8px);transition:transform .15s}
+.modal-overlay.show .modal{transform:none}
+.modal .m-ic{width:38px;height:38px;border-radius:10px;display:grid;place-items:center;background:var(--danger-soft);color:var(--danger);font-size:17px;margin-bottom:12px}
+.modal h3{margin:0 0 6px;font-size:15px}.modal p{margin:0 0 18px;font-size:13px;color:var(--muted)}
+.modal .m-actions{display:flex;gap:8px}.modal .m-actions .btn{flex:1}
+.toast-stack{position:fixed;bottom:20px;left:20px;z-index:200;display:flex;flex-direction:column;gap:8px;max-width:320px}
+.toast{display:flex;align-items:flex-start;gap:9px;padding:11px 13px;border-radius:8px;background:var(--text);color:#fff;box-shadow:0 12px 30px -12px rgba(0,0,0,.4);font-size:13px;transform:translateX(-110%);opacity:0;transition:transform .22s,opacity .2s}
+.toast.show{transform:none;opacity:1}.toast .t-ic{font-weight:700}.toast.success .t-ic{color:#6ee7b7}.toast.error .t-ic{color:#fca5a5}
+.toast .t-close{margin-right:auto;cursor:pointer;color:#9ca3af;background:none;border:0;font-size:13px}
+.err-box{margin-top:12px;background:var(--danger-soft);border:1px solid #f5c2c8;color:var(--danger);padding:10px 14px;border-radius:8px;font-size:12.5px}
+.toplink{font-size:13px}
+.upload-box{margin:0 0 16px;padding:14px 16px;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius)}
+.upload-box input[type=file]{width:auto;display:inline-block;margin:8px 0 0;max-width:100%}
+.side-scrim{display:none}
 @media(max-width:1080px){.grid{grid-template-columns:repeat(2,1fr)}}
-@media(max-width:900px){.side{width:230px;padding:20px 12px}.main{padding:24px}}
-@media(max-width:720px){.mobile-bar{display:flex;align-items:center;justify-content:space-between;padding:14px 16px;position:sticky;top:0;z-index:30;background:rgba(10,13,20,.85);backdrop-filter:var(--blur);border-bottom:1px solid var(--glass-border)}.mobile-bar .brand{padding:0;font-size:16px}.mobile-bar .mark{width:28px;height:28px;font-size:13px}.burger{width:38px;height:38px;border-radius:10px;border:1px solid var(--glass-border-2);background:var(--glass);color:var(--text);font-size:16px;cursor:pointer}.shell{display:block}.side{position:fixed;inset:0 20% 0 0;height:100vh;width:auto;transform:translateX(105%);transition:transform .22s ease;border-left:1px solid var(--glass-border-2)}.side.open{transform:translateX(0)}.side-scrim{display:none;position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:19}.side-scrim.show{display:block}.main{padding:18px}.grid{grid-template-columns:1fr 1fr}.quick{grid-template-columns:1fr}.top{display:block}.user-chip{display:none}form.form-grid{max-width:100%}.toast-stack{left:12px;right:12px;bottom:14px;max-width:none}}
-@media(prefers-reduced-motion:reduce){*{animation-duration:.001ms !important;transition-duration:.001ms !important}}
+@media(max-width:900px){.main{padding:22px}}
+@media(max-width:720px){.shell{flex-direction:column}.side{position:fixed;right:0;top:0;width:260px;height:100vh;transform:translateX(100%);transition:transform .2s;border-left:1px solid var(--line)}.side.open{transform:none}.side-scrim{display:block;position:fixed;inset:0;background:rgba(22,24,29,.4);z-index:15;opacity:0;pointer-events:none;transition:opacity .2s}.side-scrim.show{opacity:1;pointer-events:auto}.mobile-bar{display:flex;align-items:center;justify-content:space-between;padding:12px 16px;position:sticky;top:0;z-index:10;background:var(--surface);border-bottom:1px solid var(--line)}.mobile-bar .brand{padding:0;font-size:15px}.mobile-bar .mark{width:26px;height:26px;font-size:12px}.burger{width:36px;height:36px;border-radius:8px;border:1px solid var(--line-2);background:var(--surface);cursor:pointer;font-size:16px}.main{padding:18px 16px 40px}.quick{grid-template-columns:1fr}.top h1{font-size:18px}}
+@media(max-width:520px){.grid{grid-template-columns:1fr}.form-actions{flex-direction:column}.form-actions .btn{width:100%}}
+@media(prefers-reduced-motion:reduce){*{animation-duration:.001ms!important;transition-duration:.001ms!important}}
+/* Button tones: the same shape, different meaning. */
+.btn-success{background:var(--ok);border-color:var(--ok);color:#fff}.btn-success:hover{filter:brightness(.94)}
+.btn-danger{background:var(--surface);border-color:#f0c2c8;color:var(--danger)}.btn-danger:hover{background:var(--danger-soft);filter:none}
+.btn-warn{background:var(--surface);border-color:#ecd9b0;color:var(--warn)}.btn-warn:hover{filter:brightness(.97)}
+.btn-info{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}.btn-info:hover{filter:brightness(.97)}
+/* Dark mode: same layout, different palette. */
+body.dark{--bg:#0f1115;--surface:#171a20;--line:#262b33;--line-2:#333a45;--text:#e8eaf0;--muted:#9aa3b2;--muted-2:#6b7382;--accent:#5b8def;--accent-soft:#1c2740;--ok:#2f9e6e;--ok-soft:#13291f;--danger:#e05c68;--danger-soft:#2b1518;--warn:#d29a3a}
+body.dark .mobile-bar{background:var(--surface);border-bottom:1px solid var(--line)}
+body.dark .table-wrap{background:var(--surface)}
+body.dark tbody tr:hover{background:#1d2129}
+body.dark pre,body.dark code{background:var(--bg)}
+body.dark .modal{box-shadow:0 20px 50px -20px rgba(0,0,0,.7)}
+.spark{display:flex;align-items:flex-end;gap:10px;height:110px;padding:6px 0 0}
+.spark-col{display:flex;flex-direction:column;align-items:center;gap:6px;flex:1;min-width:0}
+.spark-col small{color:var(--muted);font-size:10.5px}
+.spark-bar{width:100%;max-width:34px;min-height:3px;background:var(--accent);border-radius:6px 6px 0 0;opacity:.85}
+.pill{display:inline-block;padding:2px 10px;border-radius:99px;background:var(--bg);border:1px solid var(--line-2);font-size:11.5px;color:var(--muted)}
+.pill.ok{background:var(--ok-soft);border-color:var(--ok);color:var(--ok)}
+.pill.bad{background:var(--danger-soft);border-color:var(--danger);color:var(--danger)}
+body.dark .avatar{background:var(--line-2);color:var(--text)}
+.login-box{width:min(360px,92vw);background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:28px 26px}
+.login-box h2{margin:0 0 6px;font-size:17px}.login-box p{margin:0 0 18px;color:var(--muted);font-size:13px}
+.login-box .mark{margin-bottom:16px}
+.login-box label{margin-bottom:6px}
+.login-box button{width:100%;margin-top:12px;border:0;border-radius:8px;padding:10px;min-height:40px;background:var(--accent);color:#fff;font-weight:600;font-size:13.5px;cursor:pointer}
+.login-box button:hover{filter:brightness(.94)}
+.login-box button#toggle-login-password{margin-top:8px;background:transparent;color:var(--muted);border:1px solid var(--line-2)}
+body.login{display:grid;place-items:center}
 """
 
 WEB_ADMIN_JS = r"""
@@ -143,7 +237,7 @@ WEB_ADMIN_JS = r"""
 function initDrawer(){var burger=document.querySelector("[data-burger]");var side=document.querySelector(".side");var scrim=document.querySelector(".side-scrim");if(!burger||!side)return;function open(){side.classList.add("open");scrim&&scrim.classList.add("show")}function close(){side.classList.remove("open");scrim&&scrim.classList.remove("show")}burger.addEventListener("click",function(){side.classList.contains("open")?close():open()});scrim&&scrim.addEventListener("click",close);side.querySelectorAll("a").forEach(function(a){a.addEventListener("click",close)})}
 var stack;function ensureStack(){if(stack)return stack;stack=document.createElement("div");stack.className="toast-stack";document.body.appendChild(stack);return stack}
 function showToast(message,type){if(!message)return;var s=ensureStack();var el=document.createElement("div");el.className="toast "+(type==="error"?"error":"success");var icon=type==="error"?"!":"✓";el.innerHTML='<span class="t-ic">'+icon+'</span><span>'+message+'</span><button type="button" class="t-close" aria-label="بستن">✕</button>';s.appendChild(el);requestAnimationFrame(function(){el.classList.add("show")});function remove(){el.classList.remove("show");setTimeout(function(){el.remove()},250)}el.querySelector(".t-close").addEventListener("click",remove);setTimeout(remove,4200)}
-window.AvalToast=showToast;
+window.LiteToast=showToast;
 function initFlashAsToast(){var flash=document.querySelector(".flash");if(flash)showToast(flash.textContent.trim(),flash.classList.contains("err")?"error":"success")}
 function ensureModal(){var existing=document.getElementById("confirm-modal");if(existing)return existing;var overlay=document.createElement("div");overlay.className="modal-overlay";overlay.id="confirm-modal";overlay.innerHTML='<div class="modal"><div class="m-ic">!</div><h3 id="confirm-title">حذف این مورد؟</h3><p id="confirm-body">این عملیات قابل بازگشت نیست.</p><div class="m-actions"><button type="button" class="btn secondary" data-cancel>انصراف</button><button type="button" class="btn danger" data-confirm>حذف کن</button></div></div>';document.body.appendChild(overlay);return overlay}
 function initDeleteModals(){var forms=document.querySelectorAll("form[data-confirm-delete]");if(!forms.length)return;var overlay=ensureModal();var titleEl=overlay.querySelector("#confirm-title");var bodyEl=overlay.querySelector("#confirm-body");var cancelBtn=overlay.querySelector("[data-cancel]");var confirmBtn=overlay.querySelector("[data-confirm]");var pendingForm=null;function close(){overlay.classList.remove("show");pendingForm=null}forms.forEach(function(form){form.addEventListener("submit",function(e){if(form.dataset.confirmed==="1")return;e.preventDefault();pendingForm=form;titleEl.textContent=form.getAttribute("data-confirm-title")||"حذف این مورد؟";bodyEl.textContent=form.getAttribute("data-confirm-delete")||"این عملیات قابل بازگشت نیست.";overlay.classList.add("show")})});cancelBtn.addEventListener("click",close);overlay.addEventListener("click",function(e){if(e.target===overlay)close()});document.addEventListener("keydown",function(e){if(e.key==="Escape")close()});confirmBtn.addEventListener("click",function(){if(!pendingForm)return;pendingForm.dataset.confirmed="1";pendingForm.requestSubmit?pendingForm.requestSubmit():pendingForm.submit();close()})}
@@ -153,18 +247,21 @@ document.addEventListener("DOMContentLoaded",function(){initDrawer();initFlashAs
 })();
 """
 
+BRAND_LOGO_URI = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsPSJMaXRlIEJvdCI+CiAgPGRlZnM+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj4KICAgICAgPHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjN2M5ZWZmIi8+CiAgICAgIDxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzNkZGJjMCIvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICAgIDxjbGlwUGF0aCBpZD0iYyI+PGNpcmNsZSBjeD0iMzIiIGN5PSIzMiIgcj0iMjMiLz48L2NsaXBQYXRoPgogIDwvZGVmcz4KICA8cmVjdCB4PSIyIiB5PSIyIiB3aWR0aD0iNjAiIGhlaWdodD0iNjAiIHJ4PSIxNiIgZmlsbD0idXJsKCNnKSIvPgogIDxjaXJjbGUgY3g9IjMyIiBjeT0iMzIiIHI9IjIzIiBmaWxsPSJub25lIiBzdHJva2U9IiMwYjEwMjAiIHN0cm9rZS13aWR0aD0iNC41IiBvcGFjaXR5PSIuOTIiLz4KICA8ZyBjbGlwLXBhdGg9InVybCgjYykiIHN0cm9rZT0iIzBiMTAyMCIgc3Ryb2tlLXdpZHRoPSI0LjUiIG9wYWNpdHk9Ii45MiIgZmlsbD0ibm9uZSI+CiAgICA8cGF0aCBkPSJNOSAzMmg0Nk0zMiA5djQ2TTE0LjUgMTguNWM5LjUgOCAyNS41IDggMzUgME0xNC41IDQ1LjVjOS41LTggMjUuNS04IDM1IDAiLz4KICA8L2c+CiAgPGVsbGlwc2UgY3g9IjMyIiBjeT0iMzIiIHJ4PSIxMCIgcnk9IjIzIiBmaWxsPSJub25lIiBzdHJva2U9IiMwYjEwMjAiIHN0cm9rZS13aWR0aD0iNC41IiBvcGFjaXR5PSIuOTIiLz4KICA8cGF0aCBkPSJNMjIuNSAzMmw2LjUgNi41TDQyIDI1LjUiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2ZmZmZmZiIgc3Ryb2tlLXdpZHRoPSI1IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz4KPC9zdmc+"
+
+
 WEB_ADMIN_HTML = ("""
 <!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{{ title }} | AVAL BOT</title><style>__CSS__</style></head><body>
-<div class="mobile-bar"><div class="brand"><span class="mark">A</span> AVAL <span style="color:var(--muted)">BOT</span></div><button class="burger" data-burger aria-label="منو">☰</button></div>
+<link rel="icon" type="image/svg+xml" href="{{ logo }}"><title>{{ title }} · {{ brand }}</title><style>__CSS__</style></head><body class="{{ body_class }}">
+<div class="mobile-bar"><div class="brand"><img class="mark" src="{{ logo }}" alt="" width="30" height="30"> {{ brand }}</div><button class="burger" data-burger aria-label="منو">☰</button></div>
 <div class="side-scrim"></div>
 <div class="shell">
-<aside class="side"><div class="brand"><span class="mark">A</span><div>AVAL <span>پنل مدیریت</span></div></div>
+<aside class="side"><div class="brand"><img class="mark" src="{{ logo }}" alt="" width="30" height="30"><div>{{ brand }} <span>پنل مدیریت</span></div></div>
 <div class="nav-label">مدیریت سامانه</div>
-<nav class="main-nav">{% for key,label,icon in nav %}<a href="/admin?section={{key}}" class="{% if section==key %}active{% endif %}"><span class="ic">{{icon}}</span>{{label}}</a>{% endfor %}<a href="/admin/logout" class="logout"><span class="ic">⏻</span>خروج</a></nav>
-<div class="side-foot">AVAL BOT Admin</div>
+<nav class="main-nav">{% for key,label,icon in nav %}<a href="/admin?section={{key}}" class="{% if section==key %}active{% endif %}"><span class="ic">{{icon}}</span>{{label}}</a>{% endfor %}<form method="post" action="/admin/logout" class="logout-form"><button type="submit" class="logout"><span class="ic">⏻</span>خروج</button></form></nav>
+<div class="side-foot">{{ brand }}</div>
 </aside>
-<main class="main"><div class="top"><div><h1>{{ title }}</h1><div class="crumb">مدیریت / {{ title }}</div></div><div class="user-chip"><div class="avatar">A</div><span class="dot"></span> پنل مدیریت امن</div></div>
+<main class="main"><div class="top"><div><h1>{{ title }}</h1><div class="crumb">مدیریت / {{ title }}</div></div><div class="user-chip"><a class="theme-switch" href="/admin/toggle-theme?section=/admin?section={{ section }}"><span class="theme-option" data-theme-option="light">☀️ روشن</span><span class="theme-option" data-theme-option="dark">🌙 تیره</span></a><div class="avatar">A</div><span class="dot"></span> پنل مدیریت</div></div>
 {% if flash %}<div class="flash">{{flash}}</div>{% endif %}
 {{ body|safe }}
 </main></div>
@@ -172,10 +269,64 @@ WEB_ADMIN_HTML = ("""
 </body></html>
 """).replace("__CSS__", WEB_ADMIN_CSS).replace("__JS__", WEB_ADMIN_JS)
 
-WEB_NAV = [("dashboard", "نمای کلی", "🏠"), ("runtime", "کنترل Bot و تنظیمات", "⚙️"), ("backups", "بک‌آپ دیتابیس", "💾"), ("panels", "زیرساخت پنل‌ها", "🌐"), ("products", "ساخت و مدیریت Config", "🛍"), ("home", "جایگذاری دکمه‌های Bot", "🧩"), ("users", "کاربران", "👥")]
+WEB_NAV = [("dashboard", "نمای کلی", "🏠"), ("runtime", "تنظیمات", "⚙️"), ("gateways", "درگاه پرداخت", "💳"), ("backups", "بک‌آپ", "💾"), ("panels", "پنل‌ها", "🌐"), ("products", "محصولات", "🛍"), ("home", "دکمه‌های ربات", "🧩"), ("users", "کاربران", "👥")]
+
+def sales_last_days(days: int = 7) -> list[dict]:
+    """Approved revenue per day for the mini chart (Persian weekday labels)."""
+    connection = get_db()
+    try:
+        rows = connection.execute(
+            "SELECT date(created_at) AS d, SUM(amount) AS total, COUNT(*) AS cnt "
+            "FROM orders WHERE status='approved' AND created_at >= date('now', ?) GROUP BY d",
+            (f"-{days - 1} days",),
+        ).fetchall()
+    finally:
+        connection.close()
+    by_date = {row["d"]: (row["total"] or 0, row["cnt"]) for row in rows}
+    result = []
+    fa_week = ["دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه", "یکشنبه"]
+    for offset in range(days - 1, -1, -1):
+        import datetime as _dt
+        day = _dt.date.today() - _dt.timedelta(days=offset)
+        total, cnt = by_date.get(day.isoformat(), (0, 0))
+        result.append({"date": day.isoformat(), "label": fa_week[day.weekday()], "total": total, "count": cnt})
+    return result
+
+
+def panel_server_status(timeout: float = 2.5) -> list[dict]:
+    """One liveness probe per active panel; results are honest and cached briefly."""
+    cached = getattr(panel_server_status, "_cache", None)
+    import time as _time
+    if cached and _time.time() - cached[0] < 60:
+        return cached[1]
+    import httpx as _httpx
+    results = []
+    connection = get_db()
+    try:
+        rows = connection.execute(
+            "select name, base_url, active, panel_type from xui_panels order by id"
+        ).fetchall()
+    finally:
+        connection.close()
+    for row in rows:
+        panel = {"name": row["name"], "base_url": row["base_url"], "active": row["active"], "panel_type": row["panel_type"] or "xui"}
+        if not panel["active"]:
+            results.append({"name": panel["name"], "type": panel["panel_type"], "alive": None})
+            continue
+        try:
+            response = _httpx.get(panel["base_url"].rstrip("/") + "/", timeout=timeout, follow_redirects=False)
+            alive = response.status_code < 500
+        except Exception:
+            alive = False
+        results.append({"name": panel["name"], "type": panel.get("panel_type", "xui"), "alive": alive})
+    panel_server_status._cache = (_time.time(), results)
+    return results
+
 
 def web_render(section, title, body, request, flash=None):
-    return HTMLResponse(Template(WEB_ADMIN_HTML).render(nav=WEB_NAV, section=section, title=title, body=body, flash=flash or request.query_params.get("flash") or request.cookies.get("aval_flash")))
+    theme = request.cookies.get("lite_theme", "light")
+    body_class = "dark" if theme == "dark" else ""
+    return HTMLResponse(_JINJA.from_string(WEB_ADMIN_HTML).render(nav=WEB_NAV, section=section, title=title, body=body, body_class=body_class, flash=flash or request.query_params.get("flash") or request.cookies.get("lite_flash"), brand=brand_name(), logo=BRAND_LOGO_URI))
 
 def web_guard(request):
     token=request.cookies.get(WEB_SESSION_COOKIE)
@@ -187,13 +338,13 @@ def web_guard(request):
 
 
 def web_login_page(error=""):
-    return HTMLResponse("""<!doctype html><html lang='fa' dir='rtl'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>ورود مدیریت | AVAL BOT</title>
+    return HTMLResponse(("""<!doctype html><html lang='fa' dir='rtl'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><link rel='icon' type='image/svg+xml' href='__LOGO__'><title>ورود | __BRAND__</title>
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;600;700;800&display=swap');
 :root{--bg:#0a0d14;--glass:rgba(255,255,255,.045);--glass-border-2:rgba(255,255,255,.14);--text:#eef1fb;--muted:#8992ad;--accent:#7c9eff;--accent-2:#3ddbc0;--accent-ink:#071022;--danger:#ff6b7b;--radius-lg:20px;--radius-sm:10px}
 *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;font-family:'Vazirmatn',Tahoma,sans-serif;color:var(--text);background:radial-gradient(1100px 620px at 8% -8%,#2947ff33,transparent 55%),radial-gradient(900px 520px at 108% 12%,#17d9c433,transparent 50%),var(--bg)}
 .login-box{width:min(380px,92vw);background:var(--glass);border:1px solid var(--glass-border-2);border-radius:var(--radius-lg);padding:32px 28px;backdrop-filter:blur(22px);-webkit-backdrop-filter:blur(22px);box-shadow:0 20px 60px -20px rgba(0,0,0,.65)}
-.mark{width:46px;height:46px;border-radius:13px;display:grid;place-items:center;background:linear-gradient(145deg,var(--accent),var(--accent-2));color:var(--accent-ink);font-weight:800;font-size:19px;margin-bottom:18px}
+.mark{width:46px;height:46px;border-radius:13px;display:block;margin-bottom:18px}
 .login-box h2{margin:0 0 6px;font-size:19px}.login-box p{margin:0 0 22px;color:var(--muted);font-size:13px}
 label{display:block;font-size:12.5px;color:var(--muted);font-weight:600;margin-bottom:7px}
 input{width:100%;background:rgba(255,255,255,.035);color:var(--text);border:1px solid var(--glass-border-2);padding:12px 13px;border-radius:var(--radius-sm);font-size:13.5px;font-family:inherit;outline:none}
@@ -203,8 +354,8 @@ button:hover{filter:brightness(1.07)}
 .err-box{margin-top:14px;background:rgba(255,107,123,.1);border:1px solid rgba(255,107,123,.3);color:#ffd6db;padding:11px 14px;border-radius:var(--radius-sm);font-size:12.5px}
 </style></head><body>
 <form class='login-box' method='post' action='/admin/login'>
-<div class='mark'>A</div>
-<h2>ورود به مدیریت AVAL BOT</h2>
+<img class='mark' src='__LOGO__' alt='' width='46' height='46'>
+<h2>ورود به __BRAND__</h2>
 <p>رمز پنل را وارد کنید.</p>
 <label>رمز عبور</label>
 <input name='password' type='password' required autofocus placeholder='••••••••'>
@@ -212,7 +363,7 @@ button:hover{filter:brightness(1.07)}
 <button>ورود</button>
 <script>document.getElementById('toggle-login-password').addEventListener('click',function(){var input=document.querySelector("input[name=password]");var visible=input.type==='text';input.type=visible?'password':'text';this.textContent=visible?'نمایش رمز':'مخفی‌کردن رمز'})</script>
 """ + (f"<div class='err-box'>{error}</div>" if error else "") + """
-</form></body></html>""")
+</form></body></html>""").replace("__BRAND__", html.escape(brand_name())).replace("__LOGO__", BRAND_LOGO_URI))
 
 @app.get("/", response_class=HTMLResponse)
 async def web_root():
@@ -244,18 +395,34 @@ async def web_runtime_config(request: Request):
     admin_ids = str(form.get("admin_ids") or "").strip()
     password = str(form.get("web_password") or "")
     password_again = str(form.get("web_password_again") or "")
+    support_id = str(form.get("support_id") or "").strip()
+    support_username = str(form.get("support_username") or "").strip().lstrip("@")
+    reseller_panel_text_input = str(form.get("reseller_panel_text") or "").strip()
+    brand_name_input = re.sub(r"\s+", " ", str(form.get("brand_name") or "")).strip()
     if bot_token and len(bot_token) < 10:
         return RedirectResponse("/admin?section=runtime&flash=" + quote("Bot Token واردشده معتبر نیست."), status_code=303)
     if password or password_again:
         if password != password_again or len(password) < 8:
             return RedirectResponse("/admin?section=runtime&flash=" + quote("رمزها برابر نیستند یا کمتر از ۸ کاراکتر هستند."), status_code=303)
+    if support_id and not support_id.isdigit():
+        return RedirectResponse("/admin?section=runtime&flash=" + quote("آیدی پشتیبان باید فقط عدد باشد."), status_code=303)
     updates = {}
     if bot_token:
         updates["BOT_TOKEN"] = bot_token
     if admin_ids:
         updates["ADMIN_IDS"] = admin_ids
+    if support_id:
+        updates["SUPPORT_ID"] = support_id
+    if support_username:
+        updates["SUPPORT_USERNAME"] = support_username
+    if reseller_panel_text_input:
+        set_bot_setting("reseller_panel_text", reseller_panel_text_input)
+    if brand_name_input:
+        set_bot_setting(BRAND_SETTING, brand_name_input[:BRAND_MAX_LENGTH].strip())
     if password:
         updates["WEB_ADMIN_PASSWORD"] = password
+        # Every existing session knew the old password; all of them must die.
+        WEB_SESSIONS.clear()
     if not updates:
         return RedirectResponse(f"/admin?section=runtime&flash=" + quote("تغییری برای ذخیره وارد نشده است."), status_code=303)
     try:
@@ -265,7 +432,7 @@ async def web_runtime_config(request: Request):
         if IS_CONTAINER_PLATFORM and not ENV_FILE.exists():
             try:
                 ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
-                ENV_FILE.write_text("# managed by AVAL BOT admin panel\n", encoding="utf-8")
+                ENV_FILE.write_text("# managed by Lite admin panel\n", encoding="utf-8")
             except OSError:
                 pass
         update_env_file(ENV_FILE, updates)
@@ -400,7 +567,7 @@ async def web_backups_list(request: Request):
 <html lang="fa" dir="rtl">
 <head>
 <meta charset="utf-8">
-<title>بک‌آپ‌ها — AVAL BOT</title>
+<title>بک‌آپ‌ها — {html.escape(brand_name())}</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
   body {{ font-family: system-ui, sans-serif; background:#0f1115; color:#e5e7eb; padding:20px; }}
@@ -542,7 +709,7 @@ async def web_runtime_delete_bot(request: Request):
         message = "این پلتفرم از حذف سرویس پشتیبانی نمی‌کند."
         return RedirectResponse(f"/admin?section=runtime&flash={quote(message)}", status_code=303)
     try:
-        subprocess.run(["sudo", "-n", "/usr/local/sbin/aval-bot-admin", "bot", "remove"], capture_output=True, timeout=20, check=False)
+        subprocess.run(["sudo", "-n", "/usr/local/sbin/litebot-admin", "bot", "remove"], capture_output=True, timeout=20, check=False)
         message = "سرویس Bot حذف شد؛ Web Panel و دیتابیس دست‌نخورده باقی ماندند."
     except (OSError, subprocess.SubprocessError):
         message = "حذف سرویس Bot انجام نشد."
@@ -554,6 +721,10 @@ async def web_admin(request: Request):
     if not web_guard(request): return web_login_page()
     section=request.query_params.get("section","dashboard")
     connection=get_db()
+    sales = sales_last_days()
+    sales_max = max((d["total"] for d in sales), default=0)
+    sales_week_total = sum(d["total"] for d in sales)
+    servers = panel_server_status()
     stats={"users":connection.execute("select count(*) from users").fetchone()[0],"products":connection.execute("select count(*) from products where active=1 and category_id is not null").fetchone()[0],"panels":connection.execute("select count(*) from xui_panels where active=1").fetchone()[0],"orders":connection.execute("select count(*) from orders where status='approved'").fetchone()[0]}
     if section=="backups":
         # The backup manager has its own page/routes; redirect there.
@@ -567,7 +738,7 @@ async def web_admin(request: Request):
                 active = True
             else:
                 try:
-                    result = subprocess.run(["sudo", "-n", "/usr/local/sbin/aval-bot-admin", service_key, "status"], capture_output=True, text=True, timeout=5)
+                    result = subprocess.run(["sudo", "-n", "/usr/local/sbin/litebot-admin", service_key, "status"], capture_output=True, text=True, timeout=5)
                     active = result.returncode == 0 and result.stdout.strip() == "active"
                 except (OSError, subprocess.SubprocessError):
                     active = False
@@ -581,58 +752,129 @@ async def web_admin(request: Request):
         masked_token = "تنظیم شده (مخفی)" if env_values.get("BOT_TOKEN") else "تنظیم نشده"
         masked_password = "تنظیم شده (مخفی)" if env_values.get("WEB_ADMIN_PASSWORD") else "تنظیم نشده"
         masked_ids = "تنظیم شده (مخفی)" if env_values.get("ADMIN_IDS") else "تنظیم نشده"
-        body = Template("""<div class='card'><h2>کنترل سرویس‌ها</h2><p class='muted'>از این بخش می‌توانی Bot و Web Panel را مستقل کنترل کنی.</p><div class='table-wrap'><table><tr><th>سرویس</th><th>وضعیت</th><th>عملیات</th></tr>{% for s in services %}<tr><td>{{s['label']}}</td><td>{% if s['active'] %}<span class='badge'>فعال</span>{% else %}<span class='badge off'>متوقف</span>{% endif %}</td><td><div class='actions'><form method='post' action='/admin/runtime/{{s['key']}}/start'><button class='btn secondary'>Start</button></form><form method='post' action='/admin/runtime/{{s['key']}}/stop'><button class='btn danger'>Stop</button></form><form method='post' action='/admin/runtime/{{s['key']}}/restart'><button class='btn'>Restart</button></form>{% if s['key']=='bot' %}<form method='post' action='/admin/runtime/delete-bot' onsubmit="return confirm('سرویس Bot حذف شود؟ Web Panel و دیتابیس حفظ می‌شوند.')"><button class='btn danger'>حذف Bot</button></form>{% endif %}</div></td></tr>{% endfor %}</table></div></div><div class='card'><h2>تنظیمات نصب</h2><p class='muted'>مقدارهای حساس نمایش داده نمی‌شوند. رمزها قابل مشاهده نیستند؛ فقط می‌توانی آن‌ها را تغییر بدهی.</p><div class='table-wrap'><table><tr><th>تنظیم</th><th>مقدار امن</th></tr><tr><td>BOT_TOKEN</td><td><code>{{token}}</code></td></tr><tr><td>ADMIN_IDS</td><td><code>{{ids}}</code></td></tr><tr><td>WEB_ADMIN_PASSWORD</td><td>{{password}}</td></tr></table></div><h3>تغییر تنظیمات</h3><form method='post' action='/admin/runtime/config' class='form-grid'><div class='field'><label>Bot Token جدید (خالی = بدون تغییر)</label><input name='bot_token' type='password' data-reveal autocomplete='new-password'></div><div class='field'><label>Admin IDs جدید (مثلاً 123,456؛ خالی = بدون تغییر)</label><input name='admin_ids' inputmode='numeric'></div><div class='field'><label>رمز Web Panel جدید (خالی = بدون تغییر)</label><input name='web_password' type='password' data-reveal autocomplete='new-password' minlength='8'></div><div class='field'><label>تکرار رمز جدید</label><input name='web_password_again' type='password' data-reveal autocomplete='new-password' minlength='8'></div><div class='form-actions'><button class='btn'>ذخیره و اعمال</button></div></form></div>""").render(services=service_rows, token=masked_token, ids=masked_ids, password=masked_password)
+        body = _JINJA.from_string("""<div class='card'><h2>کنترل سرویس‌ها</h2><p class='muted'>از این بخش می‌توانی Bot و Web Panel را مستقل کنترل کنی.</p><div class='table-wrap'><table><tr><th>سرویس</th><th>وضعیت</th><th>عملیات</th></tr>{% for s in services %}<tr><td>{{s['label']}}</td><td>{% if s['active'] %}<span class='badge'>فعال</span>{% else %}<span class='badge off'>متوقف</span>{% endif %}</td><td><div class='actions'><form method='post' action='/admin/runtime/{{s['key']}}/start'><button class='btn secondary'>Start</button></form><form method='post' action='/admin/runtime/{{s['key']}}/stop'><button class='btn danger'>Stop</button></form><form method='post' action='/admin/runtime/{{s['key']}}/restart'><button class='btn'>Restart</button></form>{% if s['key']=='bot' %}<form method='post' action='/admin/runtime/delete-bot' onsubmit="return confirm('سرویس Bot حذف شود؟ Web Panel و دیتابیس حفظ می‌شوند.')"><button class='btn danger'>حذف Bot</button></form>{% endif %}</div></td></tr>{% endfor %}</table></div></div><div class='card'><h2>تنظیمات نصب</h2><p class='muted'>مقدارهای حساس نمایش داده نمی‌شوند. رمزها قابل مشاهده نیستند؛ فقط می‌توانی آن‌ها را تغییر بدهی.</p><div class='table-wrap'><table><tr><th>تنظیم</th><th>مقدار امن</th></tr><tr><td>BOT_TOKEN</td><td><code>{{token}}</code></td></tr><tr><td>ADMIN_IDS</td><td><code>{{ids}}</code></td></tr><tr><td>WEB_ADMIN_PASSWORD</td><td>{{password}}</td></tr></table></div><h3>تغییر تنظیمات</h3><form method='post' action='/admin/runtime/config' class='form-grid'><div class='field'><label>Bot Token جدید (خالی = بدون تغییر)</label><input name='bot_token' type='password' data-reveal autocomplete='new-password'></div><div class='field'><label>Admin IDs جدید (مثلاً 123,456؛ خالی = بدون تغییر)</label><input name='admin_ids' inputmode='numeric'></div><div class='field'><label>رمز Web Panel جدید (خالی = بدون تغییر)</label><input name='web_password' type='password' data-reveal autocomplete='new-password' minlength='8'></div><div class='field'><label>تکرار رمز جدید</label><input name='web_password_again' type='password' data-reveal autocomplete='new-password' minlength='8'></div><h2 style='margin-top:18px'>پشتیبانی</h2><p class='muted'>شناسه‌ای که با دکمه‌ی «🆘 پشتیبانی» به کاربران نمایش داده می‌شود. یکی از دو مقدار کافی است؛ username اولویت دارد.</p><div class='field'><label>آیدی عددی تلگرام پشتیبان (SUPPORT_ID)</label><input name='support_id' inputmode='numeric' placeholder='مثلاً 6680008324' value='{{ support_id }}'></div><div class='field'><label>یوزرنیم پشتیبان (SUPPORT_USERNAME، بدون @)</label><input name='support_username' placeholder='مثلاً mahdi_support' value='{{ support_username }}'></div>
+<h2 style='margin-top:18px'>🏷 نام برند</h2><p class='muted'>نامی که مشتری در پیام خوش‌آمد، راهنما و عنوان وب‌پنل می‌بیند. نام خودِ ربات به مشتری نشان داده نمی‌شود؛ هر برندی که می‌خواهی اینجا بنویس.</p>
+<div class='field'><label>نام برند (خالی = «ربات»)</label><input name='brand_name' maxlength='40' value='{{ brand_value }}' placeholder='مثلاً Hyper VPN'></div>
+<h2 style='margin-top:18px'>🏷 پنل نمایندگی</h2><p class='muted'>متن دکمه‌ی «پنل نمایندگی» در ربات؛ لینک پشتیبانی خودکار ته همین متن اضافه می‌شود.</p>
+<div class='field'><label>متن پنل نمایندگی (HTML ساده مجاز است)</label><textarea name='reseller_panel_text' rows='5'>{{ reseller_panel_text }}</textarea></div><div class='form-actions'><button class='btn'>ذخیره و اعمال</button></div></form></div>""").render(services=service_rows, token=masked_token, ids=masked_ids, password=masked_password, support_id=os.getenv("SUPPORT_ID", ""), support_username=os.getenv("SUPPORT_USERNAME", "").lstrip("@"), reseller_panel_text=reseller_panel_text(), brand_value=get_bot_setting(BRAND_SETTING, ""))
         title="کنترل Bot و تنظیمات"
+    elif section=="gateways":
+        card_number, card_owner = card_details()
+        connection = get_db()
+        try:
+            provider_rows = connection.execute("SELECT id, key, title, enabled, config_json FROM payment_providers ORDER BY id").fetchall()
+        finally:
+            connection.close()
+        providers = [dict(row) for row in provider_rows]
+        body = _JINJA.from_string("""
+<div class='card'><h2>💳 کارت‌به‌کارت</h2><p class='muted'>روش پیش‌فرض و همیشه فعال. این جزئیات روی رسید خرید نمایش داده می‌شود.</p>
+<form method='post' action='/admin/gateways/card'>
+<div class='field'><label>شماره کارت (۱۶ رقم)</label><input name='card_number' value='{{ card_number }}' inputmode='numeric' required></div>
+<div class='field'><label>نام صاحب کارت</label><input name='card_owner' value='{{ card_owner }}' required></div>
+<button class='btn primary'>ذخیره</button>
+</form></div>
+<div class='card'><h2>🌐 درگاه‌های دیگر (کریپتو و ...)</h2><p class='muted'>درگاه فعال در صفحه پرداخت ربات قبل از کارت‌به‌کارت نمایش داده می‌شود. پیکربندی به‌صورت JSON ذخیره می‌شود؛ کلیدها هرگز در لیست نمایش داده نمی‌شوند.</p>
+<table class='table'><thead><tr><th>نام</th><th>کلید</th><th>وضعیت</th><th>عملیات</th></tr></thead><tbody>
+{% for p in providers %}
+<tr><td>{{ p.title }}</td><td><code>{{ p.key }}</code></td><td>{% if p.enabled %}<span class='pill ok'>فعال</span>{% else %}<span class='pill'>خاموش</span>{% endif %}</td>
+<td><form method='post' action='/admin/gateways/provider/{{ p.id }}/toggle' style='display:inline'><button class='btn secondary'>{% if p.enabled %}خاموش کن{% else %}روشن کن{% endif %}</button></form>
+<form method='post' action='/admin/gateways/provider/{{ p.id }}/delete' style='display:inline'><button class='btn danger'>حذف</button></form></td></tr>
+{% else %}
+<tr><td colspan='4' class='muted'>هنوز درگاهی اضافه نشده است.</td></tr>
+{% endfor %}
+</tbody></table>
+<h3 style='margin-top:16px'>افزودن درگاه</h3>
+<form method='post' action='/admin/gateways/provider/new'>
+<div class='field'><label>کلید یکتا (مثل nowpayments)</label><input name='key' required pattern='[a-z0-9_-]+'></div>
+<div class='field'><label>عنوان نمایشی</label><input name='title' required></div>
+<div class='field'><label>پیکربندی JSON (مثل {"api_key": "..."})</label><textarea name='config_json' rows='3' placeholder='{}'></textarea></div>
+<button class='btn primary'>افزودن</button>
+</form></div>
+""").render(card_number=card_number, card_owner=card_owner, providers=providers)
+        title = "درگاه‌های پرداخت"
     elif section=="panels":
-        rows=connection.execute("select id,name,base_url,active,subscription_url,api_token from xui_panels order by id desc").fetchall()
-        body=Template("""<div class='card'><h2>مدیریت پنل‌های 3x-ui</h2><p class='muted'>افزودن، ویرایش، تست اتصال، inboundها و حذف پنل از همین بخش انجام می‌شود.</p><div class='actions'><a class='btn' href='/admin/panel/new'>＋ افزودن پنل</a><a class='btn secondary' href='/admin/category/new'>＋ افزودن دسته و انتخاب inbound</a><a class='btn secondary' href='/admin?section=panel-status'>📡 وضعیت و سلامت پنل‌ها</a></div></div>""" + "<div class='card'>" + "{{ table }}" + "</div>").render(table=Template("""{% if rows %}<div class='table-wrap'><table><tr><th>نام</th><th>آدرس</th><th>Subscription</th><th>وضعیت</th><th>عملیات</th></tr>{% for r in rows %}<tr><td>{{r['name']}}</td><td>{{r['base_url']}}</td><td>{% if r['subscription_url'] %}<span class='badge'>ثبت شده</span>{% else %}<span class='badge off'>ثبت نشده</span>{% endif %}</td><td>{% if r['active'] %}<span class='badge'>فعال</span>{% else %}<span class='badge off'>غیرفعال</span>{% endif %}</td><td><div class='actions'><a class='btn secondary' href='/admin/panel/{{r['id']}}'>مدیریت</a><a class='btn secondary' href='/admin/panel/{{r['id']}}/edit'>ویرایش</a><form method='post' action='/admin/panel/{{r['id']}}/delete' onsubmit="return confirm('این پنل و اتصال‌های وابسته غیرفعال شوند؟')"><button class='btn danger'>حذف</button></form></div></td></tr>{% endfor %}</table></div>{% else %}<div class='empty'><div class='ic'>🌐</div>هنوز پنلی ثبت نشده است.</div>{% endif %}""").render(rows=rows)); title="پنل‌های 3x-ui"
+        rows=connection.execute("select id,name,base_url,active,subscription_url,api_token,panel_type from xui_panels order by id desc").fetchall()
+        body=_JINJA.from_string("""<div class='card'><h2>پنل‌ها</h2><p class='muted'>افزودن، ویرایش، تست اتصال، inboundها و حذف پنل از همین بخش انجام می‌شود.</p><div class='actions'><a class='btn' href='/admin/panel/new'>＋ افزودن پنل</a><a class='btn secondary' href='/admin/category/new'>＋ افزودن دسته و انتخاب inbound</a><a class='btn secondary' href='/admin?section=panel-status'>📡 وضعیت و سلامت پنل‌ها</a></div></div>""" + "<div class='card'>" + "{{ table|safe }}" + "</div>").render(table=_JINJA.from_string("""{% if rows %}<div class='table-wrap'><table><tr><th>نام</th><th>نوع</th><th>آدرس</th><th>Subscription</th><th>وضعیت</th><th>عملیات</th></tr>{% for r in rows %}<tr><td>{{r['name']}}</td><td><span class='badge info'>{{{'xui':'3x-ui','pasarguard':'PasarGuard'}.get(r['panel_type'],'3x-ui')}}</span></td><td>{{r['base_url']}}</td><td>{% if r['subscription_url'] %}<span class='badge'>ثبت شده</span>{% else %}<span class='badge off'>ثبت نشده</span>{% endif %}</td><td>{% if r['active'] %}<span class='badge'>فعال</span>{% else %}<span class='badge off'>غیرفعال</span>{% endif %}</td><td><div class='actions'><a class='btn secondary' href='/admin/panel/{{r['id']}}'>مدیریت</a><a class='btn secondary' href='/admin/panel/{{r['id']}}/edit'>ویرایش</a><form method='post' action='/admin/panel/{{r['id']}}/delete' onsubmit="return confirm('این پنل و اتصال‌های وابسته غیرفعال شوند؟')"><button class='btn danger'>حذف</button></form></div></td></tr>{% endfor %}</table></div>{% else %}<div class='empty'><div class='ic'>🌐</div>هنوز پنلی ثبت نشده است.</div>{% endif %}""").render(rows=rows)); title="پنل‌ها"
     elif section=="products":
         rows=connection.execute("select products.*, categories.name as category_name from products left join categories on categories.id=products.category_id where products.category_id is not null order by products.id desc").fetchall()
-        body=Template("""<div class='card'><h2>ساخت و مدیریت Config</h2><p class='muted'>این تب فقط محصولات پنلی را مدیریت می‌کند؛ موجودی دستی و کانفیگ انباری در فروش استفاده نمی‌شود.</p><div class='actions'><a class='btn' href='/admin/product/new'>＋ ساخت محصول پنلی</a><a class='btn secondary' href='/admin/test'>تنظیم سرویس تست</a></div></div><div class='card'>{% if rows %}<div class='table-wrap'><table><tr><th>نام</th><th>مدت</th><th>حجم</th><th>قیمت</th><th>دسته / مدل inbound</th><th>وضعیت</th><th>عملیات</th></tr>{% for r in rows %}<tr><td>{{r['name']}}</td><td>{{r['duration_days']}} روز</td><td>{{r['volume_gb']}} GB</td><td>{{r['price']}}</td><td>{{r['category_name'] or '—'}}</td><td>{% if r['active'] %}<span class='badge'>فعال</span>{% else %}<span class='badge off'>غیرفعال</span>{% endif %}</td><td><div class='actions'><a class='btn secondary' href='/admin/product/{{r['id']}}/edit'>✏️ ویرایش</a><form method='post' action='/admin/product/{{r['id']}}/delete' onsubmit="return confirm('محصول حذف شود؟ سفارش‌های قبلی حفظ می‌شوند.')"><button class='btn danger'>حذف</button></form></div></td></tr>{% endfor %}</table></div>{% else %}<div class='empty'><div class='ic'>🛍</div>هنوز محصولی ساخته نشده است.</div>{% endif %}</div>""").render(rows=rows); title="ساخت و مدیریت Config"
+        rows = [dict(r) for r in rows]  # sqlite3.Row is read-only; the plan cells are added below
+        for r in rows:
+            if r["kind"] == "custom":
+                r["plan_incomplete"] = r["max_volume_gb"] is None or r["max_days"] is None or r["price_per_gb"] is None
+                r["plan_days"] = f"۱ تا {fa_number(r['max_days'])} روز" if r["max_days"] is not None else "—"
+                r["plan_volume"] = (
+                    f"{fa_number(r['volume_gb'])} تا {fa_number(r['max_volume_gb'])} گیگ" if r["max_volume_gb"] is not None else "—"
+                )
+                r["plan_rate"] = f"هر گیگ {fa_number(r['price_per_gb'])} تومان" if r["price_per_gb"] is not None else "—"
+        body=_JINJA.from_string("""<div class='card'><h2>محصولات</h2><p class='muted'>این تب فقط محصولات پنلی را مدیریت می‌کند؛ موجودی دستی و کانفیگ انباری در فروش استفاده نمی‌شود.<br>«کانفیگ دلخواه» یک قلم جدا است: مشتری حجم را بین حداقل و حداکثر و مدت را تا حداکثر روز انتخاب می‌کند. قیمت = حجم × قیمت هر گیگ؛ بیش از ۳۰ روز، به ازای هر ۳۰ روزِ اضافه درصدِ تخفیف از کل مبلغ کم می‌شود. ته لیست خرید ربات نمایش داده می‌شود.</p><div class='actions'><a class='btn' href='/admin/product/new'>＋ ساخت محصول پنلی</a><a class='btn' href='/admin/custom-plan/new'>＋ افزودن کانفیگ دلخواه</a><a class='btn secondary' href='/admin/test'>تنظیم سرویس تست</a></div></div><div class='card'>{% if rows %}<div class='table-wrap'><table><tr><th>نام</th><th>مدت</th><th>حجم</th><th>قیمت</th><th>دسته / مدل inbound</th><th>وضعیت</th><th>عملیات</th></tr>{% for r in rows %}<tr><td>{{r['name']}}{% if r['kind']=='custom' %} <span class='badge'>کانفیگ دلخواه</span>{% if r['plan_incomplete'] %} <span class='badge off'>نیاز به تکمیل</span>{% endif %}{% endif %}</td>{% if r['kind']=='custom' %}<td>{{r['plan_days']}}</td><td>{{r['plan_volume']}}</td><td>{{r['plan_rate']}}</td>{% else %}<td>{{r['duration_days']}} روز</td><td>{{r['volume_gb']}} GB</td><td>{{r['price']}}</td>{% endif %}<td>{{r['category_name'] or '—'}}</td><td>{% if r['active'] %}<span class='badge'>فعال</span>{% else %}<span class='badge off'>غیرفعال</span>{% endif %}</td><td><div class='actions'><a class='btn secondary' href='/admin/product/{{r['id']}}/edit'>✏️ ویرایش</a><form method='post' action='/admin/product/{{r['id']}}/delete' onsubmit="return confirm('محصول حذف شود؟ سفارش‌های قبلی حفظ می‌شوند.')"><button class='btn danger'>حذف</button></form></div></td></tr>{% endfor %}</table></div>{% else %}<div class='empty'><div class='ic'>🛍</div>هنوز محصولی ساخته نشده است.</div>{% endif %}</div>""").render(rows=rows); title="ساخت و مدیریت Config"
     elif section=="public-products":
         rows=connection.execute("select products.*, categories.name as category_name from products join categories on categories.id=products.category_id join xui_panels on xui_panels.id=categories.panel_id where products.active=1 and categories.active=1 and xui_panels.active=1 order by products.id desc").fetchall()
-        body=Template("""<div class='card'><h2>محصولات قابل نمایش برای کاربر</h2><p class='muted'>فقط محصولاتی که کاربر می‌تواند ببیند و بخرد؛ همه از پنل 3x-ui ساخته می‌شوند.</p><div class='table-wrap'><table><tr><th>نام</th><th>مدت</th><th>حجم</th><th>قیمت</th><th>مدل پنل</th></tr>{% for r in rows %}<tr><td>{{r['name']}}</td><td>{{r['duration_days']}} روز</td><td>{{r['volume_gb']}} GB</td><td>{{r['price']}}</td><td>{{r['category_name']}}</td></tr>{% else %}<tr><td colspan='5'>محصول فعالی برای فروش وجود ندارد.</td></tr>{% endfor %}</table></div></div>""").render(rows=rows); title="محصولات قابل نمایش برای کاربر"
+        body=_JINJA.from_string("""<div class='card'><h2>محصولات قابل نمایش برای کاربر</h2><p class='muted'>فقط محصولاتی که کاربر می‌تواند ببیند و بخرد؛ همه از پنل‌های متصل ساخته می‌شوند.</p><div class='table-wrap'><table><tr><th>نام</th><th>مدت</th><th>حجم</th><th>قیمت</th><th>مدل پنل</th></tr>{% for r in rows %}<tr><td>{{r['name']}}</td><td>{{r['duration_days']}} روز</td><td>{{r['volume_gb']}} GB</td><td>{{r['price']}}</td><td>{{r['category_name']}}</td></tr>{% else %}<tr><td colspan='5'>محصول فعالی برای فروش وجود ندارد.</td></tr>{% endfor %}</table></div></div>""").render(rows=rows); title="محصولات قابل نمایش برای کاربر"
     elif section=="panel-status":
-        rows=connection.execute("select id,name,base_url,active,subscription_url,api_token from xui_panels order by id desc").fetchall()
+        rows=connection.execute("select id,name,base_url,active,subscription_url,api_token,panel_type from xui_panels order by id desc").fetchall()
         status_rows=[]
         for panel in rows:
             try:
                 snapshot=await fetch_panel_status(dict(panel))
-            except Exception:
+            except Exception as error:
+                print(f"panel status check failed for panel {panel['id']} ({panel['name']}): {type(error).__name__}: {error}")
                 snapshot={"reachable": False, "latency_ms": None, "api": "offline", "server_status": None, "inbounds": [], "error": "بررسی وضعیت پنل با خطای داخلی مواجه شد."}
             status_rows.append({"panel": panel, "status": snapshot, "text": panel_status_text(panel, snapshot)})
-        body=Template("""<div class='card'><h2>وضعیت و سلامت پنل‌ها</h2><p class='muted'>Ping شبکه، دسترسی پایه و اطلاعات عمومی سلامت نمایش داده می‌شود؛ API Token هرگز نمایش داده نمی‌شود.</p></div><div class='card'><div class='table-wrap'><table><tr><th>پنل</th><th>آدرس</th><th>وضعیت سرور</th><th>Ping</th><th>API</th><th>جزئیات</th></tr>{% for item in rows %}<tr><td>{{item['panel']['name']}}</td><td>{{item['panel']['base_url']}}</td><td>{% if item['status']['reachable'] %}<span class='badge'>آنلاین</span>{% else %}<span class='badge off'>آفلاین</span>{% endif %}</td><td>{{item['status']['latency_ms'] or '—'}} {% if item['status']['latency_ms'] %}ms{% endif %}</td><td>{{item['status']['api']}}</td><td>{{item['status']['error'] or 'اتصال TCP برقرار است'}}</td></tr>{% else %}<tr><td colspan='6'>پنلی ثبت نشده است.</td></tr>{% endfor %}</table></div></div>""").render(rows=status_rows); title="وضعیت پنل‌ها"
+        body=_JINJA.from_string("""<div class='card'><h2>وضعیت و سلامت پنل‌ها</h2><p class='muted'>Ping شبکه، دسترسی پایه و اطلاعات عمومی سلامت نمایش داده می‌شود؛ API Token هرگز نمایش داده نمی‌شود.</p></div><div class='card'><div class='table-wrap'><table><tr><th>پنل</th><th>آدرس</th><th>وضعیت سرور</th><th>Ping</th><th>API</th><th>جزئیات</th></tr>{% for item in rows %}<tr><td>{{item['panel']['name']}}</td><td>{{item['panel']['base_url']}}</td><td>{% if item['status']['reachable'] %}<span class='badge'>آنلاین</span>{% else %}<span class='badge off'>آفلاین</span>{% endif %}</td><td>{{item['status']['latency_ms'] or '—'}} {% if item['status']['latency_ms'] %}ms{% endif %}</td><td>{{item['status']['api']}}</td><td>{{item['status']['error'] or 'اتصال TCP برقرار است'}}</td></tr>{% else %}<tr><td colspan='6'>پنلی ثبت نشده است.</td></tr>{% endfor %}</table></div></div>""").render(rows=status_rows); title="وضعیت پنل‌ها"
     elif section=="users":
         rows=connection.execute("select * from users order by id desc").fetchall()
-        body=Template("""<div class='card'><h2>مدیریت کاربران</h2>{% if rows %}<div class='table-wrap'><table><tr><th>تلگرام</th><th>نام کاربری</th><th>نام</th><th>موجودی</th><th>عملیات</th></tr>{% for r in rows %}<tr><td>{{r['telegram_id']}}</td><td>{{r['username'] or '—'}}</td><td>{{r['first_name'] or '—'}}</td><td>{{r['balance']}}</td><td><a class='btn secondary' href='/admin/user/{{r['telegram_id']}}'>مشاهده و مدیریت</a></td></tr>{% endfor %}</table></div>{% else %}<div class='empty'><div class='ic'>👥</div>کاربری ثبت نشده است.</div>{% endif %}</div>""").render(rows=rows); title="کاربران"
+        body=_JINJA.from_string("""<div class='card'><h2>مدیریت کاربران</h2>{% if rows %}<div class='table-wrap'><table><tr><th>تلگرام</th><th>نام کاربری</th><th>نام</th><th>موجودی</th><th>عملیات</th></tr>{% for r in rows %}<tr><td>{{r['telegram_id']}}</td><td>{{r['username'] or '—'}}</td><td>{{r['first_name'] or '—'}}</td><td>{{r['balance']}}</td><td><a class='btn secondary' href='/admin/user/{{r['telegram_id']}}'>مشاهده و مدیریت</a></td></tr>{% endfor %}</table></div>{% else %}<div class='empty'><div class='ic'>👥</div>کاربری ثبت نشده است.</div>{% endif %}</div>""").render(rows=rows); title="کاربران"
     elif section=="home":
         layout=get_home_layout()
         rows=home_layout_rows(layout)
-        body=Template("""<div class='card'><h2>جایگذاری دقیق دکمه‌های Bot</h2><p class='muted'>هر ردیف را جداگانه می‌بینی. دکمه‌ها را بکش و دقیقاً در جای دلخواه همان ردیف یا بین ردیف‌ها رها کن.</p><form method='post' action='/admin/home-layout' onsubmit="document.getElementById('rows').value=[...document.querySelectorAll('.layout-row')].map(function(row){return [...row.querySelectorAll('.layout-btn')].map(function(x){return x.dataset.key}).join(',')}).filter(Boolean).join('|')"><div id='layout' class='layout-list'>{% for row in rows %}<div class='layout-row' data-row><div class='row-label'>ردیف {{loop.index}}</div>{% for key in row %}<button type='button' class='layout-btn' draggable='true' data-key='{{key}}'>{{labels[key]}} <span class='handle'>↕</span></button>{% endfor %}</div>{% endfor %}</div><input type='hidden' id='rows' name='rows'><div class='field' style='max-width:220px'><label>تعداد ستون پیش‌فرض</label><select name='columns'><option value='1' {% if columns==1 %}selected{% endif %}>۱</option><option value='2' {% if columns==2 %}selected{% endif %}>۲</option><option value='3' {% if columns==3 %}selected{% endif %}>۳</option></select></div><div class='form-actions' style='margin-top:14px'><button class='btn'>ذخیره جایگذاری</button></div></form></div>""").render(rows=rows, labels=HOME_BUTTONS, columns=layout['columns']); title="جایگذاری دکمه‌های Bot"
-    else: body=Template("""<div class='grid'>{% for k,v in stats.items() %}<div class='stat'><div class='ic'>{% if k=='users' %}👥{% elif k=='products' %}🛍{% elif k=='panels' %}🌐{% else %}✅{% endif %}</div><small>{{{'users':'کاربران','products':'محصولات فعال','panels':'پنل‌های فعال','orders':'اشتراک‌های تحویل‌شده'}[k]}}</small><b>{{v}}</b></div>{% endfor %}</div><div class='card'><h2>دسترسی سریع</h2><div class='quick'><a href='/admin?section=panels'>🌐 مدیریت پنل‌های 3x-ui</a><a href='/admin?section=products'>🛍 مدیریت محصولات پنلی</a><a href='/admin?section=users'>👥 مدیریت کاربران</a></div></div><div class='card'><h2>وضعیت سامانه</h2><p class='muted'>همه محصولات جدید فقط از پنل 3x-ui ساخته و تحویل می‌شوند. موجودی دستی از مسیر فروش حذف شده است.</p></div>""").render(stats=stats); title="نمای کلی"
+        body=_JINJA.from_string("""<div class='card'><h2>چیدمان دکمه‌های ربات</h2><p class='muted'>هر ردیف را جداگانه می‌بینی. دکمه‌ها را بکش و دقیقاً در جای دلخواه همان ردیف یا بین ردیف‌ها رها کن.</p><form method='post' action='/admin/home-layout' onsubmit="document.getElementById('rows').value=[...document.querySelectorAll('.layout-row')].map(function(row){return [...row.querySelectorAll('.layout-btn')].map(function(x){return x.dataset.key}).join(',')}).filter(Boolean).join('|')"><div id='layout' class='layout-list'>{% for row in rows %}<div class='layout-row' data-row><div class='row-label'>ردیف {{loop.index}}</div>{% for key in row %}<button type='button' class='layout-btn' draggable='true' data-key='{{key}}'>{{labels[key]}} <span class='handle'>↕</span></button>{% endfor %}</div>{% endfor %}</div><input type='hidden' id='rows' name='rows'><div class='field' style='max-width:220px'><label>تعداد ستون پیش‌فرض</label><select name='columns'><option value='1' {% if columns==1 %}selected{% endif %}>۱</option><option value='2' {% if columns==2 %}selected{% endif %}>۲</option><option value='3' {% if columns==3 %}selected{% endif %}>۳</option></select></div><div class='form-actions' style='margin-top:14px'><button class='btn'>ذخیره جایگذاری</button></div></form></div>""").render(rows=rows, labels=HOME_BUTTONS, columns=layout['columns']); title="جایگذاری دکمه‌های Bot"
+    else: body=_JINJA.from_string("""<div class='grid'>{% for k,v in stats.items() %}<div class='stat'><div class='ic'>{% if k=='users' %}👥{% elif k=='products' %}🛍{% elif k=='panels' %}🌐{% else %}✅{% endif %}</div><small>{{{'users':'کاربران','products':'محصولات فعال','panels':'پنل‌های فعال','orders':'اشتراک‌های تحویل‌شده'}[k]}}</small><b>{{v}}</b></div>{% endfor %}</div><div class='card'><h2>دسترسی سریع</h2><div class='quick'><a href='/admin?section=panels'>🌐 پنل‌ها</a><a href='/admin?section=products'>🛍 محصولات</a><a href='/admin?section=users'>👥 کاربران</a></div></div><div class='card'><h2>فروش ۷ روز اخیر</h2>{% if sales_max > 0 %}<div class='spark'>{% for d in sales %}<div class='spark-col' title='{{ d.date }}: {{ d.total }} تومان ({{ d.count }} سفارش)'><div class='spark-bar' style='height: {{ (d.total / sales_max * 100) | round(0, 'floor') | int }}%'></div><small>{{ d.label }}</small></div>{% endfor %}</div><p class='muted'>مجموع هفته: {{ sales_week_total }} تومان</p>{% else %}<p class='muted'>هنوز فروشی در این هفته ثبت نشده است.</p>{% endif %}</div><div class='card'><h2>وضعیت سرورها</h2>{% if servers %}<table class='table'><thead><tr><th>سرور</th><th>نوع</th><th>وضعیت</th></tr></thead><tbody>{% for sv in servers %}<tr><td>{{ sv.name }}</td><td><span class='pill'>{{ {'xui':'3x-ui','pasarguard':'پاسارگارد'}[sv.type] if sv.type in ['xui','pasarguard'] else sv.type }}</span></td><td>{% if sv.alive is none %}<span class='pill'>غیرفعال</span>{% elif sv.alive %}<span class='pill ok'>متصل</span>{% else %}<span class='pill bad'>قطع</span>{% endif %}</td></tr>{% endfor %}</tbody></table>{% else %}<p class='muted'>هنوز پنلی اضافه نشده است.</p>{% endif %}</div>""").render(stats=stats, sales=sales, sales_max=sales_max, sales_week_total=sales_week_total, servers=servers); title="نمای کلی"
     connection.close(); return web_render(section,title,body,request)
 
 @app.post("/admin/login")
 async def web_login(request: Request):
     form=await request.form(); password=str(form.get("password") or "")
     expected=os.getenv("WEB_ADMIN_PASSWORD", "")
+    client_ip = _client_ip(request)
+    if _login_blocked(client_ip):
+        return web_login_page(f"تلاش‌های ناموفق زیاد بوده است؛ {LOGIN_LOCKOUT_SECONDS // 60} دقیقه دیگر دوباره امتحان کن.")
     if expected and secrets.compare_digest(password, expected):
+        _LOGIN_ATTEMPTS.pop(client_ip, None)
         token=secrets.token_urlsafe(32); WEB_SESSIONS[token]={"expires": time.time()+WEB_SESSION_TTL}
         response=RedirectResponse("/admin",status_code=303); response.set_cookie(WEB_SESSION_COOKIE, token, httponly=True, samesite="strict", secure=os.getenv("WEB_COOKIE_SECURE","0")=="1", max_age=WEB_SESSION_TTL); return response
+    if expected:
+        _record_failed_login(client_ip)
     return web_login_page("رمز نادرست است یا WEB_ADMIN_PASSWORD تنظیم نشده.")
+
+# One form for both panel types. The fields that depend on the type are
+# toggled client-side, and validated again on the server.
+PANEL_FORM_HTML = """<div class='card'><h2>افزودن پنل</h2><form method='post' class='form-grid'>
+<div class='field'><label>نوع پنل</label><select name='panel_type' id='panel_type'><option value='xui'>3x-ui</option><option value='pasarguard'>PasarGuard</option></select></div>
+<div class='field'><label>نام پنل</label><input name='name' required placeholder='مثلاً آلمان ۱'></div>
+<div class='field'><label>آدرس پنل</label><input name='base_url' placeholder='https://panel.example.com' required><div class='hint' data-for='pasarguard' hidden>آدرس داشبورد PasarGuard، همراه با پورت؛ مثل https://panel.example.com:2087</div></div>
+<div class='field' data-for='xui'><label>لینک Subscription نمونه</label><input name='subscription_url' placeholder='https://sub.example.com/sub/{sub_id}'><div class='hint'>یک لینک ساب از همین پنل کپی کن؛ ربات بقیه را می‌سازد. می‌توانی از {sub_id} در قالب استفاده کنی.</div></div>
+<div class='field'><label>API Key</label><input name='api_token' type='password' required><div class='hint' data-for='xui'>توکن API از تنظیمات پنل 3x-ui.</div><div class='hint' data-for='pasarguard' hidden>کلیدی که با pg_key_ شروع می‌شود، از بخش API Keys در تنظیمات PasarGuard.</div></div>
+<div class='form-actions'><button class='btn'>ذخیره پنل</button><a href='/admin?section=panels' class='btn secondary'>انصراف</a></div></form></div>
+<script>(function(){var sel=document.getElementById('panel_type');function sync(){var t=sel.value;document.querySelectorAll('[data-for]').forEach(function(el){var on=el.getAttribute('data-for')===t;el.hidden=!on;el.querySelectorAll('input').forEach(function(i){i.disabled=!on})})}sel.addEventListener('change',sync);sync()})();</script>"""
+
 
 @app.get("/admin/panel/new", response_class=HTMLResponse)
 def web_panel_new(request: Request):
     if not web_guard(request): return RedirectResponse("/admin", status_code=303)
-    return web_render("panels", "افزودن پنل", """<div class='card'><h2>افزودن پنل 3x-ui</h2><form method='post' class='form-grid'><div class='field'><label>نام پنل</label><input name='name' required placeholder='مثلاً پنل آلمان ۱'></div><div class='field'><label>آدرس پنل</label><input name='base_url' placeholder='https://panel.example' required></div><div class='field'><label>لینک Subscription نمونه</label><input name='subscription_url' required></div><div class='field'><label>API Token</label><input name='api_token' type='password' required></div><div class='form-actions'><button class='btn'>ذخیره پنل</button><a href='/admin?section=panels' class='btn secondary'>انصراف</a></div></form></div>""", request)
+    return web_render("panels", "افزودن پنل", PANEL_FORM_HTML, request)
 
 @app.post("/admin/panel/new")
 async def web_panel_create(request: Request):
     if not web_guard(request): return RedirectResponse("/admin", status_code=303)
-    form=await request.form(); name=str(form.get("name") or "").strip(); base_url=normalize_xui_base_url(str(form.get("base_url") or "").strip()); subscription_url=str(form.get("subscription_url") or "").strip(); api_token=str(form.get("api_token") or "").strip()
-    if not name or not base_url or not subscription_url or not api_token: return web_render("panels","افزودن پنل","<div class='card'>همه فیلدها الزامی هستند.</div>",request)
+    form=await request.form(); name=str(form.get("name") or "").strip(); base_url=normalize_xui_base_url(str(form.get("base_url") or "").strip()); subscription_url=str(form.get("subscription_url") or "").strip(); api_token=str(form.get("api_token") or "").strip(); panel_type=str(form.get("panel_type") or "xui").strip().lower()
+    error = None
+    if panel_type not in PANEL_TYPES: error = "نوع پنل معتبر نیست."
+    elif not name or not base_url or not api_token: error = "نام، آدرس و API Key الزامی هستند."
+    elif panel_type == "xui" and not subscription_url: error = "برای پنل 3x-ui لینک Subscription نمونه الزامی است."
+    elif panel_type == "xui" and not subscription_url.startswith(("http://", "https://")): error = "لینک Subscription باید با http:// یا https:// شروع شود."
+    if error: return web_render("panels", "افزودن پنل", f"<div class='card'><p>{error}</p><a class='btn secondary' href='/admin/panel/new'>بازگشت</a></div>", request)
     try:
-        con=get_db(); con.execute("insert into xui_panels(name,base_url,subscription_url,api_token,active,created_at) values(?,?,?,?,1,?)",(name,base_url,subscription_url,api_token,now_text())); con.commit(); con.close()
+        create_xui_panel(name, base_url, api_token, subscription_url or None, panel_type=panel_type)
     except sqlite3.IntegrityError:
         return web_render("panels", "افزودن پنل", "<div class='card'>پنلی با این نام قبلاً ثبت شده است.</div>", request)
     return RedirectResponse("/admin?section=panels",status_code=303)
@@ -640,17 +882,19 @@ async def web_panel_create(request: Request):
 @app.get("/admin/panel/{panel_id}/edit", response_class=HTMLResponse)
 async def web_panel_edit(panel_id: int, request: Request):
     if not web_guard(request): return RedirectResponse("/admin", status_code=303)
-    con=get_db(); panel=con.execute("select id,name,base_url,subscription_url,active from xui_panels where id=?", (panel_id,)).fetchone(); con.close()
+    con=get_db(); panel=con.execute("select id,name,base_url,subscription_url,active,panel_type from xui_panels where id=?", (panel_id,)).fetchone(); con.close()
     if not panel: return web_render("panels", "پنل پیدا نشد", "<div class='card'>پنل وجود ندارد.</div>", request)
-    body=Template("""<div class='card'><h2>ویرایش پنل</h2><p class='muted'>API Token برای امنیت قابل مشاهده نیست؛ اگر خالی بماند، همان مقدار قبلی حفظ می‌شود.</p><form method='post' class='form-grid'><div class='field'><label>نام پنل</label><input name='name' value='{{p['name']}}' required></div><div class='field'><label>آدرس پنل</label><input name='base_url' value='{{p['base_url']}}' required></div><div class='field'><label>لینک Subscription نمونه</label><input name='subscription_url' value='{{p['subscription_url'] or ''}}' required></div><div class='field'><label>API Token جدید (اختیاری)</label><input name='api_token' type='password' placeholder='بدون تغییر'></div><div class='field'><label>وضعیت</label><select name='active'><option value='1' {% if p['active'] %}selected{% endif %}>فعال</option><option value='0' {% if not p['active'] %}selected{% endif %}>غیرفعال</option></select></div><div class='form-actions'><button class='btn'>ذخیره تغییرات</button><a href='/admin?section=panels' class='btn secondary'>انصراف</a></div></form></div>""").render(p=panel)
+    body=_JINJA.from_string("""<div class='card'><h2>ویرایش پنل</h2><p class='muted'>API Token برای امنیت قابل مشاهده نیست؛ اگر خالی بماند، همان مقدار قبلی حفظ می‌شود.</p><form method='post' class='form-grid'><div class='field'><label>نام پنل</label><input name='name' value='{{p['name']}}' required></div><div class='field'><label>آدرس پنل</label><input name='base_url' value='{{p['base_url']}}' required></div>{% if p['panel_type'] != 'pasarguard' %}<div class='field'><label>لینک Subscription نمونه</label><input name='subscription_url' value='{{p['subscription_url'] or ''}}' required></div>{% endif %}<div class='field'><label>API Token جدید (اختیاری)</label><input name='api_token' type='password' placeholder='بدون تغییر'></div><div class='field'><label>وضعیت</label><select name='active'><option value='1' {% if p['active'] %}selected{% endif %}>فعال</option><option value='0' {% if not p['active'] %}selected{% endif %}>غیرفعال</option></select></div><div class='form-actions'><button class='btn'>ذخیره تغییرات</button><a href='/admin?section=panels' class='btn secondary'>انصراف</a></div></form></div>""").render(p=panel)
     return web_render("panels", "ویرایش پنل", body, request)
 
 @app.post("/admin/panel/{panel_id}/edit")
 async def web_panel_edit_save(panel_id: int, request: Request):
     if not web_guard(request): return RedirectResponse("/admin", status_code=303)
     form=await request.form(); name=str(form.get("name") or "").strip(); base_url=str(form.get("base_url") or "").strip(); sub=str(form.get("subscription_url") or "").strip(); token=str(form.get("api_token") or ""); active=1 if str(form.get("active")) == "1" else 0
-    if not name or not base_url or not sub: return web_render("panels", "ویرایش پنل", "<div class='card'>نام، آدرس و لینک Subscription الزامی است.</div>", request)
-    con=get_db()
+    con=get_db(); ptype = panel_type_of(con.execute("select panel_type from xui_panels where id=?", (panel_id,)).fetchone() or {})
+    if not name or not base_url: con.close(); return web_render("panels", "ویرایش پنل", "<div class='card'>نام و آدرس الزامی است.</div>", request)
+    if ptype != "pasarguard" and not sub: con.close(); return web_render("panels", "ویرایش پنل", "<div class='card'>برای پنل 3x-ui لینک Subscription الزامی است.</div>", request)
+    sub = sub or None
     if token: con.execute("update xui_panels set name=?,base_url=?,subscription_url=?,api_token=?,active=? where id=?", (name,normalize_xui_base_url(base_url),sub,token,active,panel_id))
     else: con.execute("update xui_panels set name=?,base_url=?,subscription_url=?,active=? where id=?", (name,normalize_xui_base_url(base_url),sub,active,panel_id))
     con.commit(); con.close(); return RedirectResponse("/admin?section=panels", status_code=303)
@@ -663,7 +907,7 @@ async def web_panel_detail(panel_id: int, request: Request):
     category_rows = []
     for category in cats:
         category_rows.append({"row": category, "inbound_ids": ", ".join(map(str, category_inbound_ids(category))) or "—"})
-    body=Template("""<div class='card'><h2>{{p['name']}}</h2><p class='muted'>آدرس: {{p['base_url']}}</p><p style='font-size:13px;margin:0 0 16px'>لینک Subscription: {% if p['subscription_url'] %}<span class='badge'>ثبت شده</span>{% else %}<span class='badge off'>ثبت نشده</span>{% endif %}</p><div class='actions'><a class='btn' href='/admin/panel/{{p['id']}}/category/new'>＋ افزودن دسته و تنظیم inbound</a><form method='post' action='/admin/panel/{{p['id']}}/test'><button class='btn secondary'>تست اتصال</button></form><form method='post' action='/admin/panel/{{p['id']}}/delete' data-confirm-delete="اطلاعات این پنل حذف می‌شود. ادامه می‌دهید؟" data-confirm-title="حذف پنل"><button class='btn danger'>حذف پنل</button></form></div></div><div class='card'><h2>Inbound / دسته‌بندی‌ها</h2>{% if cats %}<div class='table-wrap'><table><tr><th>نام</th><th>Inbound IDها</th><th>وضعیت</th><th>عملیات</th></tr>{% for item in cats %}{% set c=item['row'] %}<tr><td>{{c['name']}}</td><td>{{item['inbound_ids']}}</td><td>{% if c['active'] %}<span class='badge'>فعال</span>{% else %}<span class='badge off'>غیرفعال</span>{% endif %}</td><td><div class='actions'>{% if c['active'] %}<a class='btn secondary' href='/admin/category/{{c['id']}}/edit'>ویرایش inbound</a><form method='post' action='/admin/category/{{c['id']}}/delete' data-confirm-delete="این دسته و اتصال محلی آن حذف می‌شود. ادامه می‌دهید؟" data-confirm-title="حذف دسته"><button class='btn danger'>حذف</button></form>{% endif %}</div></td></tr>{% endfor %}</table></div>{% else %}<div class='empty'><div class='ic'>📁</div>دسته‌ای برای این پنل ثبت نشده است.</div>{% endif %}</div>""").render(p=panel,cats=category_rows)
+    body=_JINJA.from_string("""<div class='card'><h2>{{p['name']}}</h2><p class='muted'>آدرس: {{p['base_url']}}</p><p style='font-size:13px;margin:0 0 16px'>لینک Subscription: {% if p['subscription_url'] %}<span class='badge'>ثبت شده</span>{% else %}<span class='badge off'>ثبت نشده</span>{% endif %}</p><div class='actions'><a class='btn' href='/admin/panel/{{p['id']}}/category/new'>＋ افزودن دسته و تنظیم inbound</a><form method='post' action='/admin/panel/{{p['id']}}/test'><button class='btn secondary'>تست اتصال</button></form><form method='post' action='/admin/panel/{{p['id']}}/delete' data-confirm-delete="اطلاعات این پنل حذف می‌شود. ادامه می‌دهید؟" data-confirm-title="حذف پنل"><button class='btn danger'>حذف پنل</button></form></div></div><div class='card'><h2>Inbound / دسته‌بندی‌ها</h2>{% if cats %}<div class='table-wrap'><table><tr><th>نام</th><th>Inbound IDها</th><th>وضعیت</th><th>عملیات</th></tr>{% for item in cats %}{% set c=item['row'] %}<tr><td>{{c['name']}}</td><td>{{item['inbound_ids']}}</td><td>{% if c['active'] %}<span class='badge'>فعال</span>{% else %}<span class='badge off'>غیرفعال</span>{% endif %}</td><td><div class='actions'>{% if c['active'] %}<a class='btn secondary' href='/admin/category/{{c['id']}}/edit'>ویرایش inbound</a><form method='post' action='/admin/category/{{c['id']}}/delete' data-confirm-delete="این دسته و اتصال محلی آن حذف می‌شود. ادامه می‌دهید؟" data-confirm-title="حذف دسته"><button class='btn danger'>حذف</button></form>{% endif %}</div></td></tr>{% endfor %}</table></div>{% else %}<div class='empty'><div class='ic'>📁</div>دسته‌ای برای این پنل ثبت نشده است.</div>{% endif %}</div>""").render(p=panel,cats=category_rows)
     return web_render("panels", "مدیریت پنل", body, request)
 
 @app.get("/admin/category/new", response_class=HTMLResponse)
@@ -697,7 +941,7 @@ async def web_panel_inbounds(panel_id: int, request: Request):
     panel = get_xui_panel(panel_id)
     if not panel: return {"ok": False, "message": "پنل پیدا نشد."}
     try:
-        items = await XUIClient(panel).list_inbounds()
+        items = await panel_client(panel).list_inbounds()
     except XUIError:
         return {"ok": False, "message": "دریافت inboundهای پنل ناموفق بود."}
     return {"ok": True, "items": items}
@@ -760,7 +1004,7 @@ async def web_panel_test(panel_id: int, request: Request):
     message="پنل پیدا نشد."
     if panel:
         try:
-            result=await XUIClient(panel).list_inbounds(); message="اتصال موفق است؛ inboundها دریافت شدند." if result is not None else "پاسخ معتبری از پنل دریافت نشد."
+            result=await panel_client(panel).list_inbounds(); unit="گروه" if panel_type_of(panel) == "pasarguard" else "inbound"; message=f"اتصال موفق است؛ {len(result)} {unit} دریافت شد." if result is not None else "پاسخ معتبری از پنل دریافت نشد."
         except XUIError:
             message="اتصال ناموفق بود. جزئیات حساس نمایش داده نمی‌شود."
     return web_render("panels","تست اتصال",f"<div class='card'>{message}</div>",request)
@@ -804,6 +1048,26 @@ async def web_product_new(request: Request):
     body=f"""<div class='card'><h2>افزودن محصول پنلی</h2><p class='muted'>محصول فقط به مدل inbound وصل می‌شود و موجودی دستی ندارد.</p><form method='post' class='form-grid'><div class='field'><label>نام محصول</label><input name='name' required></div><div class='field'><label>مدت (روز)</label><input name='duration_days' type='number' min='1' required></div><div class='field'><label>حجم (GB)</label><input name='volume_gb' type='number' min='0.01' step='0.01' required></div><div class='field'><label>قیمت (تومان)</label><input name='price' type='number' min='0' step='1' required></div><div class='field'><label>مدل inbound</label><select name='category_id' required><option value=''>انتخاب کن</option>{options}</select></div><div class='form-actions'><button class='btn'>ذخیره محصول</button><a href='/admin?section=products' class='btn secondary'>انصراف</a></div></form></div>"""
     return web_render("products", "افزودن محصول پنلی", body, request)
 
+@app.get("/admin/custom-plan/new", response_class=HTMLResponse)
+async def web_custom_plan_new(request: Request):
+    if not web_guard(request): return RedirectResponse("/admin", status_code=303)
+    con=get_db(); categories=con.execute("select id,name,panel_id from categories where active=1 order by name").fetchall(); con.close()
+    options="".join(f"<option value='{c['id']}'>{html.escape(c['name'])} (پنل {c['panel_id']})</option>" for c in categories)
+    body=f"""<div class='card'><h2>افزودن کانفیگ دلخواه</h2><p class='muted'>مشتری حجم را بین حداقل و حداکثر و مدت را از ۱ روز تا حداکثر روز انتخاب می‌کند. قیمت = حجم × قیمت هر گیگ؛ تعداد روز روی قیمت اثر ندارد، فقط بیش از ۳۰ روز به ازای هر ۳۰ روزِ اضافه درصدِ تخفیف از مبلغ نهایی کم می‌شود.</p><form method='post' class='form-grid'><div class='field'><label>نام (همین در لیست خرید ربات دیده می‌شود)</label><input name='name' value='کانفیگ دلخواه' required></div><div class='field'><label>دسته / پنل</label><select name='category_id' required><option value=''>انتخاب کن</option>{options}</select></div><div class='field'><label>حداقل حجم (گیگ)</label><input name='min_volume_gb' type='number' min='0.01' step='0.01' required></div><div class='field'><label>حداکثر حجم (گیگ)</label><input name='max_volume_gb' type='number' min='0.01' step='0.01' required></div><div class='field'><label>حداکثر روز</label><input name='max_days' type='number' min='1' step='1' required><div class='hint'>حداقل مدت همیشه ۱ روز است.</div></div><div class='field'><label>قیمت هر گیگ (تومان)</label><input name='price_per_gb' type='number' min='1' step='1' required></div><div class='field'><label>درصد تخفیف به ازای هر ۳۰ روزِ اضافه (خالی = بدون تخفیف)</label><input name='discount_percent' type='number' min='0' max='100' step='0.5'></div><div class='form-actions'><button class='btn'>ذخیره کانفیگ دلخواه</button><a href='/admin?section=products' class='btn secondary'>انصراف</a></div></form></div>"""
+    return web_render("products", "افزودن کانفیگ دلخواه", body, request)
+
+
+@app.post("/admin/custom-plan/new")
+async def web_custom_plan_create(request: Request):
+    if not web_guard(request): return RedirectResponse("/admin", status_code=303)
+    form = await request.form()
+    try:
+        create_custom_plan(**_parse_custom_plan_form(form))
+    except ValueError as error:
+        return web_render("products", "افزودن کانفیگ دلخواه", f"<div class='card'><p>{html.escape(str(error))}</p><a class='btn secondary' href='/admin/custom-plan/new'>بازگشت به فرم</a></div>", request)
+    return RedirectResponse("/admin?section=products", status_code=303)
+
+
 @app.post("/admin/product/new")
 async def web_product_create(request: Request):
     if not web_guard(request): return RedirectResponse("/admin", status_code=303)
@@ -826,10 +1090,34 @@ async def web_product_edit(product_id: int, request: Request):
     categories = con.execute("select id,name,panel_id from categories where active=1 order by name").fetchall()
     con.close()
     if not product:
-        return web_render("products", "ویرایش Config", "<div class='card'>محصول پیدا نشد.</div>", request)
+        return web_render("products", "ویرایش", "<div class='card'>موردی پیدا نشد.</div>", request)
     options = "".join(f"<option value='{c['id']}' {'selected' if c['id'] == product['category_id'] else ''}>{html.escape(c['name'])} (پنل {c['panel_id']})</option>" for c in categories)
-    body = f"""<div class='card'><h2>ویرایش Config</h2><form method='post' class='form-grid'><div class='field'><label>نام محصول</label><input name='name' value='{html.escape(str(product['name']), quote=True)}' required></div><div class='field'><label>مدت (روز)</label><input name='duration_days' type='number' min='1' value='{product['duration_days']}' required></div><div class='field'><label>حجم (GB)</label><input name='volume_gb' type='number' min='0.01' step='0.01' value='{product['volume_gb']}' required></div><div class='field'><label>قیمت (تومان)</label><input name='price' type='number' min='0' step='1' value='{product['price']}' required></div><div class='field'><label>مدل inbound</label><select name='category_id' required>{options}</select></div><div class='form-actions'><button class='btn'>ذخیره تغییرات</button><a href='/admin?section=products' class='btn secondary'>انصراف</a></div></form></div>"""
+    name_field = f"<div class='field'><label>نام</label><input name='name' value='{html.escape(str(product['name']), quote=True)}' required></div>"
+    base_fields = (
+        f"<div class='field'><label>مدت (روز)</label><input name='duration_days' type='number' min='1' value='{product['duration_days']}' required></div>"
+        f"<div class='field'><label>حجم (GB)</label><input name='volume_gb' type='number' min='0.01' step='0.01' value='{product['volume_gb']}' required></div>"
+        f"<div class='field'><label>قیمت (تومان)</label><input name='price' type='number' min='0' step='1' value='{product['price']}' required></div>"
+    )
+    inbound_field = f"<div class='field'><label>مدل inbound</label><select name='category_id' required>{options}</select></div>"
+    if product["kind"] == "custom":
+        def box(column):  # a limit the old model did not have shows as an empty box
+            return product[column] if product[column] is not None else ""
+        body = f"""<div class='card'><h2>ویرایش کانفیگ دلخواه</h2><form method='post' action='/admin/custom-plan/{product_id}/edit' class='form-grid'>{name_field}<div class='field'><label>دسته / پنل</label><select name='category_id' required>{options}</select></div><div class='field'><label>حداقل حجم (گیگ)</label><input name='min_volume_gb' type='number' min='0.01' step='0.01' value='{product['volume_gb']}' required></div><div class='field'><label>حداکثر حجم (گیگ)</label><input name='max_volume_gb' type='number' min='0.01' step='0.01' value='{box('max_volume_gb')}' required></div><div class='field'><label>حداکثر روز</label><input name='max_days' type='number' min='1' step='1' value='{box('max_days')}' required><div class='hint'>حداقل مدت همیشه ۱ روز است.</div></div><div class='field'><label>قیمت هر گیگ (تومان)</label><input name='price_per_gb' type='number' min='1' step='1' value='{box('price_per_gb')}' required></div><div class='field'><label>درصد تخفیف به ازای هر ۳۰ روزِ اضافه (خالی = بدون تخفیف)</label><input name='discount_percent' type='number' min='0' max='100' step='0.5' value='{product['extra_30d_discount_percent'] or ''}'></div><div class='form-actions'><button class='btn'>ذخیره تغییرات</button><a href='/admin?section=products' class='btn secondary'>انصراف</a></div></form></div>"""
+        return web_render("products", "ویرایش کانفیگ دلخواه", body, request)
+    body = f"""<div class='card'><h2>ویرایش Config</h2><form method='post' class='form-grid'>{name_field}{base_fields}{inbound_field}<div class='form-actions'><button class='btn'>ذخیره تغییرات</button><a href='/admin?section=products' class='btn secondary'>انصراف</a></div></form></div>"""
     return web_render("products", "ویرایش Config", body, request)
+
+
+def _parse_custom_plan_form(form) -> dict:
+    return dict(
+        name=str(form.get("name") or ""),
+        category_id=form.get("category_id") or 0,
+        min_volume_gb=form.get("min_volume_gb") or 0,
+        max_volume_gb=form.get("max_volume_gb") or 0,
+        max_days=form.get("max_days") or 0,
+        price_per_gb=form.get("price_per_gb") or 0,
+        discount_percent=form.get("discount_percent") or "",
+    )
 
 
 @app.post("/admin/product/{product_id}/edit")
@@ -845,6 +1133,19 @@ async def web_product_edit_save(product_id: int, request: Request):
         return web_render("products", "ویرایش Config", "<div class='card'>اطلاعات نامعتبر است یا مدل inbound فعال نیست.</div>", request)
     if not update_product(product_id, name, days, volume, price, category_id):
         return web_render("products", "ویرایش Config", "<div class='card'>ویرایش انجام نشد؛ نام تکراری یا محصول غیرفعال است.</div>", request)
+    return RedirectResponse("/admin?section=products", status_code=303)
+
+
+@app.post("/admin/custom-plan/{product_id}/edit")
+async def web_custom_plan_edit_save(product_id: int, request: Request):
+    if not web_guard(request): return RedirectResponse("/admin", status_code=303)
+    form = await request.form()
+    try:
+        ok = update_custom_plan(product_id, **_parse_custom_plan_form(form))
+    except ValueError as error:
+        return web_render("products", "ویرایش کانفیگ دلخواه", f"<div class='card'><p>{html.escape(str(error))}</p><a class='btn secondary' href='/admin/product/{product_id}/edit'>بازگشت</a></div>", request)
+    if not ok:
+        return web_render("products", "ویرایش کانفیگ دلخواه", "<div class='card'>ویرایش انجام نشد؛ این مورد فعال نیست یا کانفیگ دلخواه نیست.</div>", request)
     return RedirectResponse("/admin?section=products", status_code=303)
 
 
@@ -874,7 +1175,7 @@ async def web_user_detail(telegram_id: int, request: Request):
     if not web_guard(request): return RedirectResponse("/admin", status_code=303)
     con=get_db(); user=con.execute("select * from users where telegram_id=?", (telegram_id,)).fetchone(); orders=con.execute("select o.id,o.status,o.amount,o.created_at,p.name from orders o left join products p on p.id=o.product_id where o.telegram_id=? order by o.id desc limit 20", (telegram_id,)).fetchall(); con.close()
     if not user: return web_render("users", "کاربر پیدا نشد", "<div class='card'>کاربر وجود ندارد.</div>", request)
-    body=Template("""<div class='card'><h2>{{u['first_name'] or 'کاربر'}}</h2><p class='muted'>Telegram ID: {{u['telegram_id']}} · Username: {{u['username'] or '—'}}</p><p style='font-size:14px;margin:0 0 18px'>موجودی فعلی: <b>{{u['balance']}}</b> تومان</p><form method='post' action='/admin/user/{{u['telegram_id']}}/balance' class='form-grid' style='max-width:360px'><div class='field'><label>مقدار تغییر موجودی (مثبت یا منفی)</label><input name='amount' type='number' step='1' required placeholder='مثلاً 50000 یا -20000'></div><button class='btn'>ثبت تغییر موجودی</button></form></div><div class='card'><h2>آخرین سفارش‌ها</h2>{% if orders %}<div class='table-wrap'><table><tr><th>شناسه</th><th>محصول</th><th>مبلغ</th><th>وضعیت</th><th>تاریخ</th></tr>{% for o in orders %}<tr><td>{{o['id']}}</td><td>{{o['name'] or '—'}}</td><td>{{o['amount']}}</td><td>{{o['status']}}</td><td>{{o['created_at']}}</td></tr>{% endfor %}</table></div>{% else %}<div class='empty'><div class='ic'>📦</div>سفارشی ثبت نشده است.</div>{% endif %}</div>""").render(u=user, orders=orders)
+    body=_JINJA.from_string("""<div class='card'><h2>{{u['first_name'] or 'کاربر'}}</h2><p class='muted'>Telegram ID: {{u['telegram_id']}} · Username: {{u['username'] or '—'}}</p><p style='font-size:14px;margin:0 0 18px'>موجودی فعلی: <b>{{u['balance']}}</b> تومان</p><form method='post' action='/admin/user/{{u['telegram_id']}}/balance' class='form-grid' style='max-width:360px'><div class='field'><label>مقدار تغییر موجودی (مثبت یا منفی)</label><input name='amount' type='number' step='1' required placeholder='مثلاً 50000 یا -20000'></div><button class='btn'>ثبت تغییر موجودی</button></form></div><div class='card'><h2>آخرین سفارش‌ها</h2>{% if orders %}<div class='table-wrap'><table><tr><th>شناسه</th><th>محصول</th><th>مبلغ</th><th>وضعیت</th><th>تاریخ</th></tr>{% for o in orders %}<tr><td>{{o['id']}}</td><td>{{o['name'] or '—'}}</td><td>{{o['amount']}}</td><td>{{o['status']}}</td><td>{{o['created_at']}}</td></tr>{% endfor %}</table></div>{% else %}<div class='empty'><div class='ic'>📦</div>سفارشی ثبت نشده است.</div>{% endif %}</div>""").render(u=user, orders=orders)
     return web_render("users", "جزئیات کاربر", body, request)
 
 @app.post("/admin/user/{telegram_id}/balance")
@@ -889,16 +1190,17 @@ async def web_user_balance(telegram_id: int, request: Request):
 async def web_panel_status(request: Request):
     if not web_guard(request): return RedirectResponse("/admin", status_code=303)
     con = get_db()
-    panels = con.execute("select id,name,base_url,active,subscription_url,api_token from xui_panels order by id desc").fetchall()
+    panels = con.execute("select id,name,base_url,active,subscription_url,api_token,panel_type from xui_panels order by id desc").fetchall()
     con.close()
     rows = []
     for panel in panels:
         try:
             snapshot = await fetch_panel_status(dict(panel))
-        except Exception:
+        except Exception as error:
+            print(f"panel status check failed for panel {panel['id']} ({panel['name']}): {type(error).__name__}: {error}")
             snapshot = {"reachable": False, "latency_ms": None, "api": "offline", "server_status": None, "inbounds": [], "error": "بررسی وضعیت پنل با خطای داخلی مواجه شد."}
         rows.append({"panel": panel, "status": snapshot})
-    body = Template("""<div class='card'><h2>وضعیت واقعی پنل‌ها</h2><p class='muted'>برای هر پنل درخواست احراز هویت‌شده به API ارسال می‌شود. نتیجه شامل سلامت API، Ping، CPU، RAM، Disk، Xray و inboundهاست.</p></div><div class='card'><div class='table-wrap'><table><tr><th>پنل</th><th>وضعیت API</th><th>Ping</th><th>سرور</th><th>Xray</th><th>Inbound</th><th>جزئیات</th></tr>{% for item in rows %}{% set s=item['status'] %}{% set server=s['server_status'] or {} %}{% set xray=server.get('xray') or {} %}<tr><td>{{item['panel']['name']}}<br><small>{{item['panel']['base_url']}}</small></td><td>{% if s['api']=='online' %}<span class='badge'>آنلاین</span>{% else %}<span class='badge off'>آفلاین</span>{% endif %}</td><td>{{s['latency_ms'] or '—'}}{% if s['latency_ms'] %} ms{% endif %}</td><td>CPU: {{server.get('cpu','—')}}<br>RAM: {{server.get('mem',{}).get('current','—')}} / {{server.get('mem',{}).get('total','—')}}<br>Disk: {{server.get('disk',{}).get('current','—')}} / {{server.get('disk',{}).get('total','—')}}</td><td>{{xray.get('state','—')}}<br>{{xray.get('version','—')}}</td><td>{{s['inbounds']|length}}</td><td>{{s['error'] or 'تأیید شد'}}</td></tr>{% else %}<tr><td colspan='7'>پنلی ثبت نشده است.</td></tr>{% endfor %}</table></div></div>""").render(rows=rows)
+    body = _JINJA.from_string("""<div class='card'><h2>وضعیت واقعی پنل‌ها</h2><p class='muted'>برای هر پنل درخواست احراز هویت‌شده به API ارسال می‌شود. نتیجه شامل سلامت API، Ping، CPU، RAM، Disk، Xray و inboundهاست.</p></div><div class='card'><div class='table-wrap'><table><tr><th>پنل</th><th>وضعیت API</th><th>Ping</th><th>سرور</th><th>Xray</th><th>Inbound</th><th>جزئیات</th></tr>{% for item in rows %}{% set s=item['status'] %}{% set server=s['server_status'] or {} %}{% set xray=server.get('xray') or {} %}<tr><td>{{item['panel']['name']}}<br><small>{{item['panel']['base_url']}}</small></td><td>{% if s['api']=='online' %}<span class='badge'>آنلاین</span>{% else %}<span class='badge off'>آفلاین</span>{% endif %}</td><td>{{s['latency_ms'] or '—'}}{% if s['latency_ms'] %} ms{% endif %}</td><td>CPU: {{server.get('cpu','—')}}<br>RAM: {{server.get('mem',{}).get('current','—')}} / {{server.get('mem',{}).get('total','—')}}<br>Disk: {{server.get('disk',{}).get('current','—')}} / {{server.get('disk',{}).get('total','—')}}</td><td>{{xray.get('state','—')}}<br>{{xray.get('version','—')}}</td><td>{{s['inbounds']|length}}</td><td>{{s['error'] or 'تأیید شد'}}</td></tr>{% else %}<tr><td colspan='7'>پنلی ثبت نشده است.</td></tr>{% endfor %}</table></div></div>""").render(rows=rows)
     return web_render("panel-status", "وضعیت واقعی پنل‌ها", body, request)
 
 
@@ -925,7 +1227,132 @@ async def web_product_enable(product_id: int, request: Request):
     if not web_guard(request): return RedirectResponse("/admin", status_code=303)
     con=get_db(); con.execute("update products set active=1 where id=? and category_id in (select c.id from categories c join xui_panels p on p.id=c.panel_id where c.active=1 and p.active=1)", (product_id,)); con.commit(); con.close(); return RedirectResponse("/admin?section=products",status_code=303)
 
-@app.get("/admin/logout")
+@app.get("/admin/toggle-theme")
+def web_toggle_theme(request: Request):
+    """Flip light/dark (or set an explicit ?to=); remembered per browser."""
+    current = request.cookies.get("lite_theme", "light")
+    target = request.query_params.get("to", "")
+    next_theme = target if target in ("light", "dark") else ("dark" if current != "dark" else "light")
+    back = str(request.query_params.get("back") or request.query_params.get("section") or "/admin")
+    if not back.startswith("/admin"):
+        back = "/admin"  # never bounce off the panel
+    response = RedirectResponse(back, status_code=303)
+    response.set_cookie("lite_theme", next_theme, max_age=365 * 86400, httponly=False, samesite="strict")
+    return response
+
+
+@app.post("/admin/runtime/support")
+async def web_runtime_support(request: Request):
+    """Save the support identity shown behind the Telegram support button."""
+    if not web_guard(request):
+        return RedirectResponse("/admin", status_code=303)
+    form = await request.form()
+    support_id = str(form.get("support_id") or "").strip()
+    support_username = str(form.get("support_username") or "").strip().lstrip("@")
+    if support_id and not support_id.isdigit():
+        return RedirectResponse("/admin?section=runtime&flash=" + quote("آیدی پشتیبان باید فقط عدد باشد."), status_code=303)
+    updates = {}
+    if support_id:
+        updates["SUPPORT_ID"] = support_id
+    if support_username:
+        updates["SUPPORT_USERNAME"] = support_username
+    if not updates:
+        return RedirectResponse("/admin?section=runtime&flash=" + quote("چیزی برای ذخیره وارد نشده است."), status_code=303)
+    try:
+        update_env_file(ENV_FILE, updates)
+    except (ValueError, OSError):
+        return RedirectResponse("/admin?section=runtime&flash=" + quote("ذخیره‌سازی ناموفق بود."), status_code=303)
+    load_dotenv(ENV_FILE, override=True)
+    return RedirectResponse("/admin?section=runtime&flash=" + quote("شناسه پشتیبانی ذخیره شد."), status_code=303)
+
+
+@app.post("/admin/runtime/reseller-panel")
+async def web_runtime_reseller_panel(request: Request):
+    """Edit the reseller-panel message shown behind the Telegram button."""
+    if not web_guard(request):
+        return RedirectResponse("/admin", status_code=303)
+    form = await request.form()
+    panel_text = str(form.get("panel_text") or "").strip()
+    if not panel_text:
+        return RedirectResponse("/admin?section=runtime&flash=" + quote("متن خالی است."), status_code=303)
+    set_bot_setting("reseller_panel_text", panel_text)
+    return RedirectResponse("/admin?section=runtime&flash=" + quote("متن پنل نمایندگی ذخیره شد."), status_code=303)
+
+
+@app.post("/admin/gateways/card")
+async def web_gateways_card(request: Request):
+    """Edit the card-to-card receipt details."""
+    if not web_guard(request):
+        return RedirectResponse("/admin", status_code=303)
+    form = await request.form()
+    try:
+        number, owner = validate_gateway_card(str(form.get("card_number") or ""), str(form.get("card_owner") or ""))
+    except ValueError as error:
+        return RedirectResponse("/admin?section=gateways&flash=" + quote(str(error)), status_code=303)
+    update_env_file(ENV_FILE, {"CARD_NUMBER": number, "CARD_OWNER": owner})
+    load_dotenv(ENV_FILE, override=True)
+    return RedirectResponse("/admin?section=gateways&flash=" + quote("جزئیات کارت ذخیره شد."), status_code=303)
+
+
+@app.post("/admin/gateways/provider/new")
+async def web_gateway_provider_new(request: Request):
+    """Register a gateway; it stays disabled until toggled on."""
+    if not web_guard(request):
+        return RedirectResponse("/admin", status_code=303)
+    form = await request.form()
+    key = str(form.get("key") or "").strip().lower()
+    title = str(form.get("title") or "").strip()
+    config_raw = str(form.get("config_json") or "").strip() or "{}"
+    if not re.fullmatch(r"[a-z0-9_-]+", key) or not title:
+        return RedirectResponse("/admin?section=gateways&flash=" + quote("کلید باید حروف/رقم/خط تیره باشد و عنوان لازم است."), status_code=303)
+    try:
+        config = json.loads(config_raw)
+        if not isinstance(config, dict):
+            raise ValueError
+    except ValueError:
+        return RedirectResponse("/admin?section=gateways&flash=" + quote("پیکربندی JSON معتبر نیست."), status_code=303)
+    connection = get_db()
+    try:
+        try:
+            connection.execute(
+                "INSERT INTO payment_providers (key, title, enabled, config_json, created_at) VALUES (?, ?, 0, ?, ?)",
+                (key, title, json.dumps(config, ensure_ascii=False), now_text()),
+            )
+            connection.commit()
+        except sqlite3.IntegrityError:
+            return RedirectResponse("/admin?section=gateways&flash=" + quote("درگاهی با این کلید از قبل هست."), status_code=303)
+    finally:
+        connection.close()
+    return RedirectResponse("/admin?section=gateways&flash=" + quote(f"درگاه «{title}» اضافه شد (خاموش)."), status_code=303)
+
+
+@app.post("/admin/gateways/provider/{provider_id}/toggle")
+async def web_gateway_provider_toggle(provider_id: int, request: Request):
+    if not web_guard(request):
+        return RedirectResponse("/admin", status_code=303)
+    connection = get_db()
+    try:
+        connection.execute("UPDATE payment_providers SET enabled = CASE enabled WHEN 1 THEN 0 ELSE 1 END WHERE id = ?", (provider_id,))
+        connection.commit()
+    finally:
+        connection.close()
+    return RedirectResponse("/admin?section=gateways&flash=" + quote("وضعیت درگاه عوض شد."), status_code=303)
+
+
+@app.post("/admin/gateways/provider/{provider_id}/delete")
+async def web_gateway_provider_delete(provider_id: int, request: Request):
+    if not web_guard(request):
+        return RedirectResponse("/admin", status_code=303)
+    connection = get_db()
+    try:
+        connection.execute("DELETE FROM payment_providers WHERE id = ?", (provider_id,))
+        connection.commit()
+    finally:
+        connection.close()
+    return RedirectResponse("/admin?section=gateways&flash=" + quote("درگاه حذف شد."), status_code=303)
+
+
+@app.post("/admin/logout")
 async def web_logout(request: Request):
     token=request.cookies.get(WEB_SESSION_COOKIE); WEB_SESSIONS.pop(token, None)
     response=RedirectResponse("/admin",status_code=303); response.delete_cookie(WEB_SESSION_COOKIE); return response
@@ -946,6 +1373,109 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 # service-control helpers are unavailable there. Detect this once and let
 # the web panel degrade gracefully instead of crashing.
 IS_CONTAINER_PLATFORM = not os.path.exists("/etc/systemd/system")
+
+STARTUP_NOTICE_SETTING = "startup_notice_sent"
+
+
+def startup_message_text(bot_username: str, panel_address: str, container: bool) -> str:
+    """The 'installation succeeded' message the admins get when the bot comes up.
+
+    On a container platform there is no terminal and no `litebot-menu`, so
+    that line would only confuse; the panel is managed by the platform.
+    """
+    terminal_line = (
+        ""
+        if container
+        else "🛠 پنل مدیریت ترمینال:\n<code>sudo litebot-menu</code>\n\n"
+    )
+    return (
+        "✅ <b>نصب و راه‌اندازی با موفقیت انجام شد</b>\n\n"
+        f"🤖 ربات: @{html.escape(bot_username or '')}\n"
+        "📡 وضعیت ربات: <b>فعال</b>\n"
+        f"🌐 آدرس وب‌پنل: <code>{html.escape(panel_address)}</code>\n\n"
+        f"{terminal_line}"
+        "⚙️ تنظیمات از داخل وب‌پنل قابل تغییر است."
+    )
+
+
+def startup_notice_already_sent() -> bool:
+    return get_bot_setting(STARTUP_NOTICE_SETTING) == "1"
+
+
+def mark_startup_notice_sent() -> None:
+    set_bot_setting(STARTUP_NOTICE_SETTING, "1")
+
+
+async def notify_admins_startup(bot_instance) -> bool:
+    """Tell the admins the bot is up, with the panel address.
+
+    A server boots rarely and each boot is worth a message (its address can
+    change). A container platform restarts and redeploys on every variable
+    change, so there the notice goes out only the first time; the flag lives
+    in the database on the volume. Returns True when a message was sent.
+    """
+    if IS_CONTAINER_PLATFORM and startup_notice_already_sent():
+        return False
+    try:
+        me = await bot_instance.get_me()
+    except Exception as error:
+        print("خطا در دریافت اطلاعات ربات:", error, flush=True)
+        return False
+    message = startup_message_text(me.username or "", detect_panel_address(), IS_CONTAINER_PLATFORM)
+    sent = False
+    for admin_id in admin_ids_for_notifications():
+        try:
+            await bot_instance.send_message(admin_id, message, parse_mode="HTML")
+            sent = True
+        except Exception as error:
+            print("خطا در ارسال پیام نصب به ادمین:", error, flush=True)
+    if sent and IS_CONTAINER_PLATFORM:
+        mark_startup_notice_sent()
+    return sent
+
+
+BRAND_SETTING = "brand_name"
+BRAND_MAX_LENGTH = 40
+BRAND_DEFAULT = "ربات"
+
+
+def brand_name() -> str:
+    """The brand the customers read: set in the web panel, read live.
+
+    Empty means nobody configured it, and the neutral word is used — never
+    the product's own name, because this bot runs under other people's brands.
+    """
+    name = re.sub(r"\s+", " ", get_bot_setting(BRAND_SETTING, "")).strip()
+    return name[:BRAND_MAX_LENGTH].strip() or BRAND_DEFAULT
+
+
+def brand_html() -> str:
+    return html.escape(brand_name())
+
+
+def welcome_text(first_name: str) -> str:
+    return (
+        f"👋 به <b>{brand_html()}</b> خوش آمدی.\n\n"
+        "اشتراک VPN رو در چند ثانیه بگیر:\n"
+        "۱. روی «🛒 خرید اشتراک» بزن\n"
+        "۲. روش پرداخت رو انتخاب کن\n"
+        "۳. لینک اتصال همون‌جا برات ارسال می‌شه"
+    )
+
+
+def help_text() -> str:
+    text = (
+        f"ℹ️ <b>راهنمای {brand_html()}</b>\n\n"
+        "🛒 <b>خرید اشتراک</b> — انتخاب محصول و پرداخت کارت‌به‌کارت یا با کیف پول\n"
+        "📦 <b>اشتراک‌های من</b> — لینک اتصال و مصرف باقی‌مانده\n"
+        "🎁 <b>تست رایگان</b> — یک‌بار برای هر کاربر\n"
+        "👤 <b>حساب کاربری</b> — موجودی و شارژ کیف پول\n"
+        "📚 <b>آموزش اتصال</b> — نصب برنامه و وصل‌شدن"
+    )
+    if SUPPORT_USERNAME:
+        text += f"\n🆘 <b>پشتیبانی</b> — {html.escape(SUPPORT_USERNAME)}"
+    return text
+
 
 def detect_panel_address() -> str:
     """آدرس وب‌پنل را می‌سازد. روی Railway دامنهٔ عمومی استفاده می‌شود،
@@ -973,20 +1503,22 @@ ADMIN_IDS = {
 }
 
 
-CARD_NUMBER = os.getenv(
-    "CARD_NUMBER",
-    "شماره کارت تنظیم نشده",
-).strip()
-
-
-CARD_OWNER = os.getenv(
-    "CARD_OWNER",
-    "نام صاحب کارت تنظیم نشده",
-).strip()
+def card_details() -> tuple[str, str]:
+    """Card-to-card receipt details, read live so web edits apply at once."""
+    return (
+        os.getenv("CARD_NUMBER", "").strip() or "شماره کارت تنظیم نشده",
+        os.getenv("CARD_OWNER", "").strip() or "نام صاحب کارت تنظیم نشده",
+    )
 
 
 SUPPORT_USERNAME = os.getenv(
     "SUPPORT_USERNAME",
+    "",
+).strip()
+
+
+SUPPORT_ID = os.getenv(
+    "SUPPORT_ID",
     "",
 ).strip()
 
@@ -1005,6 +1537,17 @@ except ValueError:
 if AUTO_APPROVE_MINUTES < 1:
     AUTO_APPROVE_MINUTES = 30
 
+# AUTO_APPROVE_MINUTES only closes abandoned unpaid orders by default. To also
+# auto-approve receipts nobody has reviewed (and credit unreviewed top-ups)
+# set AUTO_APPROVE_UNREVIEWED=1. Off by default: with it on, anyone who sends
+# any photo gets a subscription once the timer runs out.
+AUTO_APPROVE_UNREVIEWED = os.getenv("AUTO_APPROVE_UNREVIEWED", "0").strip().lower() in ("1", "true", "yes", "on")
+
+# An order in 'provisioning' is between two panel calls. If the process dies
+# there, nothing would ever touch it again: admins cannot act on that status
+# and the worker only looked at pending_admin.
+PROVISIONING_STALE_MINUTES = max(1, int(os.getenv("PROVISIONING_STALE_MINUTES", "15") or 15))
+
 
 REQUIRED_CHANNEL = os.getenv(
     "REQUIRED_CHANNEL",
@@ -1017,13 +1560,13 @@ if REQUIRED_CHANNEL and not REQUIRED_CHANNEL.startswith("@"):
 
 try:
     BACKUP_INTERVAL_HOURS = int(
-        os.getenv("BACKUP_INTERVAL_HOURS", "6")
+        os.getenv("BACKUP_INTERVAL_HOURS", "24")
     )
 except ValueError:
-    BACKUP_INTERVAL_HOURS = 6
+    BACKUP_INTERVAL_HOURS = 24
 
 if BACKUP_INTERVAL_HOURS < 1:
-    BACKUP_INTERVAL_HOURS = 6
+    BACKUP_INTERVAL_HOURS = 24
 
 
 # ساختار سیستم‌عامل‌ها و کلاینت‌های آموزش اتصال.
@@ -1058,6 +1601,31 @@ def get_telegram_proxy() -> str | None:
     return proxy or None
 
 
+def review_timer_text(kind: str) -> str:
+    """The last line of the card-to-card instructions, truthful for the current mode."""
+    if AUTO_APPROVE_UNREVIEWED:
+        return f"⏱ اگر تا {AUTO_APPROVE_MINUTES} دقیقه رسید بررسی نشود، {kind} خودکار تأیید می‌شود."
+    return "⏱ بعد از ارسال رسید، معمولاً در چند دقیقه تأیید می‌شود."
+
+
+def auto_approve_mode_text() -> str:
+    """One line for the admin panel header."""
+    if AUTO_APPROVE_UNREVIEWED:
+        return f"⏱ تأیید خودکار رسیدهای بررسی‌نشده: روشن ({AUTO_APPROVE_MINUTES} دقیقه)"
+    return "⏱ تأیید خودکار رسیدهای بررسی‌نشده: خاموش — هر رسید را خودت تأیید می‌کنی"
+
+
+BOT_COMMANDS_PUBLIC = (("start", "شروع"), ("help", "راهنما"))
+
+
+async def set_bot_commands(bot_instance) -> None:
+    """Publish the command menu. Best effort: Telegram may be unreachable at start-up."""
+    try:
+        await bot_instance.set_my_commands([BotCommand(command=command, description=text) for command, text in BOT_COMMANDS_PUBLIC])
+    except Exception as error:
+        print("Could not publish the command menu:", error, flush=True)
+
+
 async def delete_webhook_with_retry(bot_instance, attempts: int = 3, base_delay: float = 2.0) -> bool:
     for attempt in range(max(1, attempts)):
         try:
@@ -1078,9 +1646,11 @@ try:
 except (RuntimeError, ValueError) as error:
     raise RuntimeError("TELEGRAM_PROXY تنظیم شده اما قابل استفاده نیست؛ آدرس Proxy را بررسی کن.") from error
 
-bot = None
-if BOT_TOKEN and not WEB_ONLY_MODE:
-    bot = Bot(token=BOT_TOKEN, session=telegram_session)
+# The Bot object is created whenever a token exists, in both modes. Creating it
+# opens no connection; only polling does. The web service needs it too: when an
+# admin approves an order from the web panel, the config is delivered through
+# this object. With WEB_ONLY the panel used to crash with bot=None.
+bot = Bot(token=BOT_TOKEN, session=telegram_session) if BOT_TOKEN else None
 dp = Dispatcher(storage=MemoryStorage())
 
 
@@ -1164,6 +1734,42 @@ def parse_telegram_post_link(link: str):
 
 class XUIError(RuntimeError):
     """خطای قابل‌نمایش برای ارتباط با پنل 3x-ui."""
+
+
+# Panel clients make a handful of sequential calls per user action (add
+# client, read it back, check status). A shared AsyncClient keeps the TLS
+# connection to each panel alive instead of handshaking on every request.
+# httpx binds a client to the event loop that first used it, and the tests
+# (and nothing else) run several loops in one process, so the cache is keyed
+# weakly by the loop object itself. Keying on id(loop) is wrong: CPython
+# reuses the address of a closed loop for the next one. In production there
+# is exactly one loop.
+_HTTP_CLIENTS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def _shared_http_client(transport=None) -> httpx.AsyncClient:
+    loop = asyncio.get_running_loop()
+    per_loop = _HTTP_CLIENTS.get(loop)
+    if per_loop is None:
+        per_loop = _HTTP_CLIENTS[loop] = {}
+    key = id(transport) if transport is not None else None
+    client = per_loop.get(key)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
+            timeout=httpx.Timeout(15.0, connect=8.0),
+            transport=transport,
+            limits=httpx.Limits(max_keepalive_connections=20, max_connections=50, keepalive_expiry=60.0),
+        )
+        per_loop[key] = client
+    return client
+
+
+async def close_panel_clients() -> None:
+    """Close every pooled panel client of the running loop (used on shutdown)."""
+    for client in list(_HTTP_CLIENTS.get(asyncio.get_running_loop(), {}).values()):
+        if not client.is_closed:
+            await client.aclose()
+    _HTTP_CLIENTS.pop(asyncio.get_running_loop(), None)
 
 
 def normalize_xui_base_url(value: str) -> str:
@@ -1442,7 +2048,7 @@ def panel_status_text(panel, status: dict) -> str:
 async def fetch_panel_status(panel, transport=None) -> dict:
     """Perform real authenticated API checks and return safe public details."""
     result = {"reachable": False, "latency_ms": None, "api": "offline", "server_status": None, "inbounds": [], "error": None}
-    client = XUIClient(panel, transport=transport)
+    client = panel_client(panel, transport=transport)
     started = time.perf_counter()
     try:
         server_status = await client.get_server_status()
@@ -1475,8 +2081,8 @@ class XUIClient:
         headers["Authorization"] = f"Bearer {self.token}"
         headers.setdefault("Accept", "application/json")
         try:
-            async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport) as client:
-                response = await client.request(method, self._url(path), headers=headers, **kwargs)
+            client = _shared_http_client(self.transport)
+            response = await client.request(method, self._url(path), headers=headers, **kwargs)
         except httpx.HTTPError as error:
             raise XUIError("اتصال به پنل برقرار نشد.") from error
         try:
@@ -1555,6 +2161,271 @@ class XUIClient:
         return await self._request("POST", f"clients/del/{quote(email, safe='')}?keepTraffic=0")
 
 
+PANEL_TYPES = {"xui": "3x-ui", "pasarguard": "PasarGuard"}
+
+
+def panel_type_of(panel) -> str:
+    """Panels created before the column existed are all 3x-ui."""
+    try:
+        value = panel["panel_type"]
+    except (KeyError, IndexError, TypeError):
+        value = None
+    value = (value or "xui").strip().lower()
+    return value if value in PANEL_TYPES else "xui"
+
+
+def panel_client(panel, transport=None):
+    """Return the API client matching the panel's type.
+
+    Both clients expose the same methods, so call sites never branch on the
+    panel type. For PasarGuard the "inbound ids" of a category are group ids.
+    """
+    # XUIClient is resolved here (not imported under another name) so that
+    # tests and plugins replacing bot.XUIClient keep working. transport is
+    # only forwarded when given, for the same reason.
+    # Clients are resolved here (not imported under another name) so that tests
+    # and plugins replacing bot.XUIClient / bot.PasarGuardClient keep working.
+    # transport is only forwarded when given, for the same reason.
+    if panel_type_of(panel) == "pasarguard":
+        return PasarGuardClient(panel, transport=transport) if transport is not None else PasarGuardClient(panel)
+    return XUIClient(panel, transport=transport) if transport is not None else XUIClient(panel)
+
+
+def _is_truthy_flag(value) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
+def pasarguard_username(value: str) -> str:
+    """Fit a name to the panel rule: 3-128 chars of [a-zA-Z0-9-_@.]."""
+    name = re.sub(r"[^A-Za-z0-9_@.\-]", "", value or "")[:128]
+    if len(name) < 3:
+        name = (name + "_user") if name else "user_x"
+    return name
+
+
+class PasarGuardClient:
+    """Talks to a PasarGuard panel (https://github.com/PasarGuard/panel).
+
+    Keeps the XUIClient method names so the provisioning, trial, status and
+    traffic code works for both panel types unchanged.
+    """
+
+    def __init__(self, panel, transport=None):
+        self.base_url = normalize_xui_base_url(panel["base_url"])
+        self.token = panel["api_token"]
+        self.transport = transport
+
+    def _url(self, path: str) -> str:
+        return f"{self.base_url}/api/{path.lstrip('/')}"
+
+    async def _request(self, method: str, path: str, **kwargs):
+        headers = kwargs.pop("headers", {})
+        headers["X-Api-Key"] = self.token
+        headers.setdefault("Accept", "application/json")
+        try:
+            client = _shared_http_client(self.transport)
+            response = await client.request(method, self._url(path), headers=headers, **kwargs)
+        except httpx.HTTPError as error:
+            raise XUIError("اتصال به پنل برقرار نشد.") from error
+        if response.status_code >= 400:
+            raise _pasarguard_error(response)
+        if response.status_code == 204 or not response.content:
+            return {}
+        try:
+            return response.json()
+        except ValueError as error:
+            raise XUIError(f"پاسخ پنل معتبر نیست (HTTP {response.status_code}).") from error
+
+    # ---- discovery -------------------------------------------------------
+
+    async def list_groups(self) -> list[dict]:
+        """Groups this API key may use.
+
+        The simple list is tried first: it needs only groups.read_simple, which
+        restricted roles have, and it is already filtered to the role's
+        allowed groups. The full list needs groups.read and answers 403 for
+        such roles (seen on a real panel).
+        """
+        try:
+            data = await self._request("GET", "groups/simple")
+        except PanelError as error:
+            if error.status_code not in (404, 405):
+                raise
+            data = await self._request("GET", "groups")
+        groups = data.get("groups") if isinstance(data, dict) else data
+        return [group for group in groups or [] if isinstance(group, dict)]
+
+    async def list_inbounds(self) -> list[dict]:
+        """Groups, shaped like XUIClient.list_inbounds rows for the pickers."""
+        groups = [group for group in await self.list_groups() if not _is_truthy_flag(group.get("is_disabled"))]
+        if not groups:
+            raise XUIError("پنل هیچ گروه فعالی برنگرداند؛ در پنل PasarGuard یک گروه بساز.")
+        return [{
+            "id": int(group["id"]),
+            "remark": str(group.get("name") or f"group {group['id']}"),
+            "protocol": "group",
+            "port": f"{len(group.get('inbound_tags') or [])} inbounds",
+        } for group in groups]
+
+    # ---- users -----------------------------------------------------------
+
+    async def add_client(self, email: str, total_gb: float, duration_days: int,
+                         telegram_id: int | None, inbound_ids: list[int],
+                         start_after_first_use: bool = False,
+                         sub_id: str | None = None) -> dict:
+        username = pasarguard_username(email)
+        if len(email or "") > 128:
+            raise XUIError("نام کاربری برای پنل PasarGuard طولانی است.")
+        if not inbound_ids:
+            raise XUIError("برای پنل PasarGuard باید حداقل یک گروه انتخاب شود.")
+        body = {
+            "username": username,
+            "status": "active",
+            "data_limit": int(max(0.0, float(total_gb)) * 1024**3),
+            "data_limit_reset_strategy": "no_reset",
+            "group_ids": [int(value) for value in inbound_ids],
+            # expire=0 is the panel's "never expires"; a zero-day plan is unlimited in time.
+            "expire": (int(time.time()) + int(duration_days) * 86400) if int(duration_days) > 0 else 0,
+        }
+        if start_after_first_use:
+            # The panel starts the timer at the first connection; expire and
+            # on_hold_expire_duration are mutually exclusive.
+            duration = max(0, int(duration_days)) * 86400
+            if duration <= 0:
+                raise XUIError("برای «شروع از اولین اتصال» مدت باید بیشتر از صفر باشد.")
+            body["status"] = "on_hold"
+            body["on_hold_expire_duration"] = duration
+            body.pop("expire")
+        data = await self._request("POST", "user", json=body)
+        user = dict(data) if isinstance(data, dict) else {}
+        # Expose the sub id under the key the shared provisioning code looks
+        # for; PasarGuard only returns the full subscription_url.
+        user["subId"] = _subscription_token(user.get("subscription_url"))
+        return {"success": True, "obj": user}
+
+    async def get_user(self, username: str) -> dict:
+        data = await self._request("GET", f"user/{quote(username, safe='')}")
+        if not isinstance(data, dict):
+            raise XUIError("اطلاعات کاربر از پنل دریافت نشد.")
+        return data
+
+    async def get_client(self, email: str) -> dict:
+        """User object plus subId/email, which the shared provisioning code reads."""
+        user = dict(await self.get_user(email))
+        user.setdefault("subId", _subscription_token(user.get("subscription_url")))
+        user.setdefault("email", user.get("username") or email)
+        return user
+
+    async def get_client_sub_id(self, email: str) -> str | None:
+        return _subscription_token((await self.get_user(email)).get("subscription_url"))
+
+    async def get_links(self, email: str) -> list[str]:
+        url = (await self.get_user(email)).get("subscription_url")
+        if not url:
+            raise XUIError("پنل برای این کاربر لینک Subscription برنگرداند.")
+        return [str(url)]
+
+    async def get_sub_links(self, sub_id: str) -> list[str]:
+        data = await self._request("GET", f"user/by-username/{quote(sub_id, safe='')}")
+        url = data.get("subscription_url") if isinstance(data, dict) else None
+        if not url:
+            raise XUIError("پنل برای این کاربر لینک Subscription برنگرداند.")
+        return [str(url)]
+
+    async def get_traffic(self, email: str) -> dict:
+        """Adapt the user object to the 3x-ui traffic shape the UI formats."""
+        user = await self.get_user(email)
+        expiry = 0
+        if user.get("expire"):
+            try:
+                expiry = int(datetime.fromisoformat(str(user["expire"])).timestamp() * 1000)
+            except ValueError:
+                expiry = 0
+        if user.get("status") == "on_hold" and user.get("on_hold_expire_duration"):
+            # Not started yet: show the full pending period as remaining time.
+            expiry = int((time.time() + int(user["on_hold_expire_duration"])) * 1000)
+        return {
+            "up": 0,
+            "down": int(user.get("used_traffic") or 0),
+            "total": int(user.get("data_limit") or 0),
+            "expiryTime": expiry,
+            "enable": user.get("status") in ("active", "on_hold"),
+        }
+
+    async def delete_client(self, email: str):
+        return await self._request("DELETE", f"user/{quote(email, safe='')}")
+
+    # ---- server ----------------------------------------------------------
+
+    async def get_server_status(self) -> dict:
+        """Adapt /api/system stats to the shape format_server_status expects."""
+        data = await self._request("GET", "system")
+        if not isinstance(data, dict):
+            raise XUIError("وضعیت سرور از پنل دریافت نشد.")
+        uptime = int(data.get("uptime_seconds") or 0)
+        return {
+            "cpu": float(data.get("cpu_usage") or 0),
+            "mem": {"current": data.get("mem_used") or 0, "total": data.get("mem_total") or 0},
+            "disk": {"current": data.get("disk_used") or 0, "total": data.get("disk_total") or 0},
+            "xray": {"state": "running", "version": str(data.get("version") or "—")},
+            "tcpCount": f"{data.get('online_users', 0)} آنلاین از {data.get('total_user', 0)}",
+        }
+
+    async def test_connection(self) -> dict:
+        """Cheapest authenticated call; needs no specific permission."""
+        data = await self._request("GET", "admin")
+        if not isinstance(data, dict):
+            raise XUIError("پاسخ معتبری از پنل دریافت نشد.")
+        return data
+
+
+def _subscription_token(url) -> str | None:
+    if not url:
+        return None
+    path = urlsplit(str(url)).path.rstrip("/")
+    return path.rsplit("/", 1)[-1] or None
+
+
+class PanelError(XUIError):
+    """A panel error that keeps the HTTP status for callers that need it."""
+
+    def __init__(self, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _pasarguard_error(response: httpx.Response) -> PanelError:
+    """Map an error response to a Persian message.
+
+    A 404 is only reported as a missing user when the panel says so. Starlette
+    answers a bare "Not Found" for unknown routes, so an older panel without
+    an endpoint must not produce "user not found".
+    """
+    try:
+        detail = response.json().get("detail")
+    except ValueError:
+        detail = None
+    if isinstance(detail, dict):  # 422: {"detail": {"field": "message"}}
+        detail = "؛ ".join(f"{key}: {value}" for key, value in detail.items())
+    if isinstance(detail, list):
+        detail = "؛ ".join(str(item.get("msg", item)) if isinstance(item, dict) else str(item) for item in detail)
+    detail = str(detail) if detail else ""
+    status = response.status_code
+    if status == 401:
+        message = "API Key یا نام کاربری پنل اشتباه است."
+    elif status == 403:
+        message = f"دسترسی این API Key کافی نیست ({detail})." if detail else "دسترسی این API Key کافی نیست."
+    elif status == 404 and detail.startswith("User not found"):
+        message = "کاربر در پنل پیدا نشد."
+    elif status == 404 and detail.startswith("Group not found"):
+        message = "گروه انتخاب‌شده در پنل پیدا نشد؛ گروه‌های دسته‌بندی را دوباره انتخاب کن."
+    else:
+        message = f"پنل خطا داد: {detail}" if detail else f"پنل خطا داد (HTTP {status})."
+    return PanelError(message, status)
+
+
 _extra_admin_ids_cache: set[int] = set()
 
 
@@ -1581,6 +2452,48 @@ def is_admin(user_id: int) -> bool:
         user_id in ADMIN_IDS
         or user_id in _extra_admin_ids_cache
     )
+
+
+@dp.message(F.text == "🧩 چیدمان دکمه‌ها")
+async def button_layout_handler(message: Message, state: FSMContext):
+    """#13: the button existed in the keyboard without any handler."""
+    if not is_admin(message.from_user.id):
+        return
+    await state.clear()
+    if os.getenv("WEB_ONLY", "0") == "1":
+        url = f"http://{os.getenv('WEB_HOST', '127.0.0.1')}:{os.getenv('WEB_PORT', '8090')}/admin?section=home"
+        await message.answer(
+            f"🧩 چیدمان دکمه‌های ربات از وب‌پنل تنظیم می‌شود:\n{html.escape(url)}\n\n"
+            "در بخش «دکمه‌های ربات» هر ردیف را با کشیدن بچین و ذخیره کن.",
+            reply_markup=admin_more_keyboard,
+            disable_web_page_preview=True,
+        )
+        return
+    await message.answer(
+        f"🧩 چیدمان دکمه‌های ربات از وب‌پنل تنظیم می‌شود:\n{html.escape(detect_panel_address())}\n\n"
+        "در بخش «دکمه‌های ربات» هر ردیف را با کشیدن بچین و ذخیره کن.",
+        reply_markup=admin_more_keyboard,
+        disable_web_page_preview=True,
+    )
+
+
+def admin_ids_for_notifications() -> list[int]:
+    """Every admin: the ones from .env plus the ones added in the bot.
+
+    Admins added through 🛡 ادمین‌ها must receive receipts, top-ups, backups and
+    worker notices exactly like the env admins: they pass is_admin() and are
+    expected to moderate.
+    """
+    return sorted(ADMIN_IDS | _extra_admin_ids_cache)
+
+
+async def notify_admins(message: str, parse_mode: str | None = None, keyboard=None) -> None:
+    """Send a text notice to every admin; one unreachable admin never blocks the rest."""
+    for admin_id in admin_ids_for_notifications():
+        try:
+            await bot.send_message(admin_id, message, parse_mode=parse_mode, reply_markup=keyboard) if keyboard else await bot.send_message(admin_id, message, parse_mode=parse_mode)
+        except Exception as error:
+            print(f"Could not reach admin {admin_id}: {error}", flush=True)
 
 
 def is_super_admin(user_id: int) -> bool:
@@ -1881,6 +2794,14 @@ def init_database():
     except sqlite3.OperationalError:
         pass
 
+    # نوع پنل مشخص می‌کند کدام کلاینت API استفاده شود. پنل‌های قدیمی
+    # همگی 3x-ui هستند؛ PasarGuard بعداً از وب‌پنل یا ربات اضافه می‌شود.
+    try:
+        connection.execute("ALTER TABLE xui_panels ADD COLUMN panel_type TEXT NOT NULL DEFAULT 'xui'")
+        connection.commit()
+    except sqlite3.OperationalError:
+        pass
+
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS xui_panel_settings (
@@ -1923,6 +2844,23 @@ def init_database():
         )
         """
     )
+
+    # کانفیگ دلخواه یک قلمِ جدا در همین جدول است (kind='custom'):
+    #   volume_gb / duration_days = حداقل حجم / حداقل مدت (مدت همیشه ۱)
+    #   price                     = کوچک‌ترین بسته (حداقل حجم × قیمت هر گیگ)؛ فقط برای نمایش
+    #   price_per_gb              = قیمت هر گیگ
+    #   max_volume_gb / max_days  = حداکثر حجم / حداکثر مدت
+    #   extra_30d_discount_percent = درصد تخفیف به ازای هر ۳۰ روزِ بیش از ۳۰ روزِ اول
+    # price_per_30_days و price_per_day از مدل‌های قبلی مانده‌اند و خوانده نمی‌شوند.
+    for column in (
+        "kind TEXT NOT NULL DEFAULT 'product'", "price_per_gb REAL", "price_per_30_days REAL",
+        "price_per_day REAL", "max_volume_gb REAL", "max_days INTEGER", "extra_30d_discount_percent REAL",
+    ):
+        try:
+            connection.execute(f"ALTER TABLE products ADD COLUMN {column}")
+            connection.commit()
+        except sqlite3.OperationalError:
+            pass
 
     # افزودن ستون category_id برای دیتابیس‌های قدیمی
     try:
@@ -2120,6 +3058,46 @@ def init_database():
         """
     )
 
+    # نمایندگان فروش (groundwork): تخفیف درصدی برای هر کاربر؛ flows بعداً.
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS resellers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            telegram_id INTEGER UNIQUE NOT NULL,
+            discount_percent INTEGER NOT NULL DEFAULT 0 CHECK (discount_percent BETWEEN 0 AND 100),
+            note TEXT,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+
+    # متن دکمه/پنل نمایندگی؛ ادمین در وب‌پنل ویرایش می‌کند و در تلگرام نمایش داده می‌شود.
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS bot_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+
+    # درگاه‌های پرداخت جانبی (groundwork): crypto و سرویس‌های ریالی دیگر؛
+    # تا وقتی enabled=0 باشد از دید کاربر پنهان‌اند و فقط کارت‌به‌کارت فعال است.
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS payment_providers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            key TEXT UNIQUE NOT NULL,
+            title TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            config_json TEXT,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+
     for column, definition in (
         ("xui_email", "TEXT"),
         ("category_id", "INTEGER"),
@@ -2159,7 +3137,13 @@ def init_database():
 # وضعیت‌های ربات
 # =========================================================
 
+class CustomConfigStates(StatesGroup):
+    waiting_volume = State()
+    waiting_duration = State()
+
+
 class AdminStates(StatesGroup):
+    waiting_panel_type = State()
     waiting_product_name = State()
     waiting_product_days = State()
     waiting_product_volume = State()
@@ -2207,6 +3191,29 @@ class UserStates(StatesGroup):
 # کیبوردها
 # =========================================================
 
+def trial_available() -> bool:
+    """Whether the free-trial button is worth showing.
+
+    Self-contained on purpose: it runs at import time (the default keyboard is
+    built here), long before the DB helpers above it are defined. It also
+    tolerates a database that has no tables yet.
+    """
+    try:
+        connection = get_db()
+        row = connection.execute(
+            """
+            SELECT ts.active, ts.category_id, c.id
+            FROM trial_settings ts
+            LEFT JOIN categories c ON c.id = ts.category_id AND c.active = 1
+            WHERE ts.id = 1
+            """
+        ).fetchone()
+        connection.close()
+    except sqlite3.Error:
+        return False
+    return bool(row and row["active"] and row["category_id"] and row["id"])
+
+
 HOME_BUTTONS = {
     "trial": "🎁 تست رایگان",
     "buy": "🛒 خرید اشتراک",
@@ -2214,6 +3221,7 @@ HOME_BUTTONS = {
     "tutorial": "📚 آموزش اتصال",
     "support": "🆘 پشتیبانی",
     "account": "👤 حساب کاربری",
+    "panel-reseller": "🏷 پنل نمایندگی",
 }
 HOME_DEFAULT_LAYOUT = {"order": list(HOME_BUTTONS), "columns": 2}
 
@@ -2258,10 +3266,14 @@ def get_home_layout():
 
 def get_main_keyboard():
     layout = get_home_layout()
+    # The trial button is only offered while a trial can actually be given;
+    # pressing it otherwise was a dead end ("existing trial finished").
+    visible = {key: text for key, text in HOME_BUTTONS.items() if key != "trial" or trial_available()}
     rows = [
-        [KeyboardButton(text=HOME_BUTTONS[key]) for key in row]
+        [KeyboardButton(text=visible[key]) for key in row if key in visible]
         for row in home_layout_rows(layout)
     ]
+    rows = [row for row in rows if row]
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
@@ -2271,25 +3283,38 @@ main_keyboard = get_main_keyboard()
 admin_keyboard = ReplyKeyboardMarkup(
     keyboard=[
         [
-            KeyboardButton(text="🛍 مدیریت محصولات"),
-            KeyboardButton(text="👥 مدیریت کاربران"),
+            KeyboardButton(text="🌐 پنل‌ها"),
+            KeyboardButton(text="🛍 محصولات"),
         ],
         [
-            KeyboardButton(text="⚙️ تنظیم تست پنلی"),
+            KeyboardButton(text="👥 کاربران"),
+            KeyboardButton(text="🧪 تست رایگان"),
+        ],
+        [
             KeyboardButton(text="📢 پیام همگانی"),
+            KeyboardButton(text="⚙️ بیشتر"),
         ],
         [
-            KeyboardButton(text="🎬 مدیریت آموزش اتصال"),
-            KeyboardButton(text="💾 بک‌آپ دیتابیس"),
+            KeyboardButton(text="🔙 خروج"),
+        ],
+    ],
+    resize_keyboard=True,
+)
+
+
+# Secondary admin actions live one tap away so the main menu stays short.
+admin_more_keyboard = ReplyKeyboardMarkup(
+    keyboard=[
+        [
+            KeyboardButton(text="🎬 آموزش اتصال"),
+            KeyboardButton(text="💾 بک‌آپ"),
         ],
         [
-            KeyboardButton(text="🛡 مدیریت ادمین‌ها"),
+            KeyboardButton(text="🛡 ادمین‌ها"),
+            KeyboardButton(text="🧩 چیدمان دکمه‌ها"),
         ],
         [
-            KeyboardButton(text="🌐 مدیریت پنل‌های VPN"),
-        ],
-        [
-            KeyboardButton(text="🔙 خروج از پنل"),
+            KeyboardButton(text="🔙 پنل مدیریت"),
         ],
     ],
     resize_keyboard=True,
@@ -2307,24 +3332,85 @@ cancel_keyboard = ReplyKeyboardMarkup(
 )
 
 
-def products_keyboard():
+FA_DIGITS = str.maketrans("0123456789,", "۰۱۲۳۴۵۶۷۸۹٬")
+
+
+def fa_price(price: float) -> str:
+    """A price in Persian digits, the only form that cannot drift inside RTL text."""
+    return f"{price:,.0f}".translate(FA_DIGITS)
+
+
+def product_button_label(name: str, price: float, panel: bool = False) -> str:
+    """One product line for a Telegram button.
+
+    Button labels are the one place Telegram clients render BiDi inconsistently
+    (several ignore \u202b embeddings entirely, which scrambled 'VIP 30 گیگ |
+    127,000 تومان' into 'price in the middle of the name'). The label is built
+    from direction-sealed segments instead of relying on one control char:
+
+    - RLM first, so first-strong clients pick an RTL base;
+    - the name sealed in FSI..PDI: mixed names like 'VIP 30 گیگ' render as one
+      unit instead of splitting at the Latin/Persian boundary;
+    - the price in Persian digits glued to 'تومان' (Arabic-script digits are
+      AN and cannot drift away from the word), also sealed.
+    """
+    suffix = " | پنلی" if panel else ""
+    name_seg = f"\u2067{name}{suffix}\u2069"
+    price_seg = f"\u2067{fa_price(price)} تومان\u2069"
+    return "\u200f" + name_seg + " | " + price_seg
+
+
+def reseller_price_note(telegram_id: int, base_price: float) -> str | None:
+    """A one-line note shown to resellers at the buy screen; None for others."""
+    discount = reseller_discount(telegram_id)
+    if not discount:
+        return None
+    return f"🏷 تخفیف نمایندگی {fa_price(discount)}٪ اعمال شد."
+
+
+def custom_plan_button_label(plan) -> str:
+    """'🧩 <name> | هر گیگ <price> تومان' — sealed for RTL like every button."""
+    return f"🧩 {product_button_label(plan['name'], plan['price_per_gb']).replace(' | ', ' | هر گیگ ', 1)}"
+
+
+def sellable_custom_plans(items) -> list:
+    """Plans a customer can actually buy: complete, and not half-configured."""
+    return [item for item in items if is_custom_plan(item) and custom_plan_is_complete(item)]
+
+
+def products_keyboard(user_id: int | None = None):
     buttons = []
 
-    products = get_products()
+    all_items = get_products()
+    products = [item for item in all_items if not is_custom_plan(item)]
+    plans = sellable_custom_plans(all_items)
     grouped = {}
     for product in products:
         grouped.setdefault(product['category_name'] or 'محصولات دستی', []).append(product)
 
+    show_headers = len(grouped) > 1
     for category_name, category_products in grouped.items():
-        buttons.append([InlineKeyboardButton(text=f"📁 {category_name}", callback_data="noop")])
+        if show_headers:
+            buttons.append([InlineKeyboardButton(text=f"📁 {category_name}", callback_data="noop")])
         for product in category_products:
+            if user_id:
+                product = dict(product)
+                product["price"] = price_for_user(user_id, product["price"])
             buttons.append([
                 InlineKeyboardButton(
-                    text=f"{product['name']} | {product['price']:,.0f} تومان",
+                    text=product_button_label(product["name"], product["price"]),
                     callback_data=f"buy:{product['id']}",
                 )
             ])
 
+    # کانفیگ‌های دلخواه همیشه ته لیست می‌آیند؛ روی دکمه قیمت هر گیگ می‌آید.
+    for plan in plans:
+        buttons.append([
+            InlineKeyboardButton(
+                text=custom_plan_button_label(plan),
+                callback_data=f"custom_config:{plan['id']}",
+            )
+        ])
     buttons.append([InlineKeyboardButton(text="❌ بستن", callback_data="close_message")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
@@ -2342,8 +3428,9 @@ def product_management_keyboard():
 def product_delete_keyboard():
     buttons = []
     for product in get_products():
+        label = f"🧩 {product['name']} (کانفیگ دلخواه)" if is_custom_plan(product) else product['name']
         buttons.append([InlineKeyboardButton(
-            text=f"🗑 {product['name']}", callback_data=f"product_delete:{product['id']}"
+            text=f"🗑 {label}", callback_data=f"product_delete:{product['id']}"
         )])
     buttons.append([InlineKeyboardButton(text="🔙 بازگشت", callback_data="product_management")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -2352,6 +3439,8 @@ def product_delete_keyboard():
 def product_edit_keyboard():
     buttons = []
     for product in get_products():
+        if is_custom_plan(product):
+            continue  # plans are edited in the web panel (products → ✏️ ویرایش)
         buttons.append([InlineKeyboardButton(
             text=f"✏️ {product['name']}", callback_data=f"product_edit:{product['id']}"
         )])
@@ -2363,7 +3452,8 @@ def admin_products_keyboard():
     buttons = []
     products = get_products()
     for product in products:
-        label = f"🌐 {product['name']} | {product['price']:,.0f} تومان | پنلی"
+        label = product_button_label(product["name"], product["price"], panel=True)
+        label = "\u200f🌐 " + label[1:]  # keep the RLM, swap the globe in front
         buttons.append([InlineKeyboardButton(
             text=label, callback_data=f"stock_product:{product['id']}"
         )])
@@ -2458,12 +3548,8 @@ def user_management_keyboard(telegram_id: int, page: int = 0):
 
 
 def users_list_keyboard(page: int = 0):
-    users = get_users()
-
-    total = len(users)
-    start = page * USERS_PER_PAGE
-    end = start + USERS_PER_PAGE
-    page_users = users[start:end]
+    page_users = get_users(limit=USERS_PER_PAGE, offset=max(0, page) * USERS_PER_PAGE)
+    total = count_users()
 
     buttons = []
 
@@ -2503,7 +3589,7 @@ def users_list_keyboard(page: int = 0):
             )
         )
 
-    if end < total:
+    if (max(0, page) + 1) * USERS_PER_PAGE < total:
         nav_row.append(
             InlineKeyboardButton(
                 text="بعدی ▶️",
@@ -2535,35 +3621,179 @@ def users_list_keyboard(page: int = 0):
     return InlineKeyboardMarkup(inline_keyboard=buttons), total
 
 
-def buy_payment_method_keyboard(order_id: int):
+def buy_payment_method_keyboard(order_id: int, wallet_ok: bool = True):
+    """Payment options; the wallet button only shows when it can actually pay."""
+    rows = []
+    if wallet_ok:
+        rows.append([
+            InlineKeyboardButton(
+                text="👛 پرداخت با کیف پول",
+                callback_data=(f"pay_wallet:{order_id}"),
+            ),
+        ])
+    for provider in enabled_payment_providers():
+        rows.append([
+            InlineKeyboardButton(
+                text=f"🌐 پرداخت با {provider['title']}",
+                callback_data=f"pay_gateway:{provider['key']}:{order_id}",
+            ),
+        ])
+    rows.append([
+        InlineKeyboardButton(
+            text="💳 پرداخت کارت‌به‌کارت",
+            callback_data=(f"pay_card:{order_id}"),
+        ),
+    ])
+    rows.append([
+        InlineKeyboardButton(
+            text="➕ شارژ کیف پول",
+            callback_data="topup_start",
+        ),
+    ])
+    rows.append([
+        InlineKeyboardButton(
+            text="❌ لغو سفارش",
+            callback_data=(f"cancel_order:{order_id}"),
+        ),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_order_keyboard(order_id: int):
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="👛 پرداخت با کیف پول",
+                    text="✅ تأیید پرداخت",
                     callback_data=(
-                        f"pay_wallet:{order_id}"
+                        f"approve_order:{order_id}"
+                    ),
+                ),
+                InlineKeyboardButton(
+                    text="❌ رد پرداخت",
+                    callback_data=(
+                        f"reject_order:{order_id}"
+                    ),
+                ),
+            ]
+        ]
+    )
+
+
+USERS_PER_PAGE = 8
+
+
+def user_management_keyboard(telegram_id: int, page: int = 0):
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="➕ افزایش موجودی",
+                    callback_data=(
+                        f"balance_add:{telegram_id}"
+                    ),
+                ),
+                InlineKeyboardButton(
+                    text="➖ کاهش موجودی",
+                    callback_data=(
+                        f"balance_sub:{telegram_id}"
                     ),
                 ),
             ],
             [
                 InlineKeyboardButton(
-                    text="💳 پرداخت کارت‌به‌کارت",
+                    text="♻️ ریست اکانت تست",
                     callback_data=(
-                        f"pay_card:{order_id}"
+                        f"reset_trial:{telegram_id}"
                     ),
                 ),
             ],
             [
                 InlineKeyboardButton(
-                    text="❌ لغو سفارش",
-                    callback_data=(
-                        f"cancel_order:{order_id}"
-                    ),
-                )
+                    text="🔙 بازگشت به لیست",
+                    callback_data=f"users_list:{page}",
+                ),
+                InlineKeyboardButton(
+                    text="❌ بستن",
+                    callback_data="close_message",
+                ),
             ],
         ]
     )
+
+
+def users_list_keyboard(page: int = 0):
+    page_users = get_users(limit=USERS_PER_PAGE, offset=max(0, page) * USERS_PER_PAGE)
+    total = count_users()
+
+    buttons = []
+
+    for user in page_users:
+        display_name = (
+            user["first_name"]
+            or (
+                "@" + user["username"]
+                if user["username"]
+                else "بدون نام"
+            )
+        )
+
+        label = f"{display_name} | {user['telegram_id']}"
+
+        if len(label) > 55:
+            label = label[:52] + "…"
+
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    text=label,
+                    callback_data=(
+                        f"user_view:{user['telegram_id']}:{page}"
+                    ),
+                )
+            ]
+        )
+
+    nav_row = []
+
+    if page > 0:
+        nav_row.append(
+            InlineKeyboardButton(
+                text="◀️ قبلی",
+                callback_data=f"users_list:{page - 1}",
+            )
+        )
+
+    if (max(0, page) + 1) * USERS_PER_PAGE < total:
+        nav_row.append(
+            InlineKeyboardButton(
+                text="بعدی ▶️",
+                callback_data=f"users_list:{page + 1}",
+            )
+        )
+
+    if nav_row:
+        buttons.append(nav_row)
+
+    buttons.append(
+        [
+            InlineKeyboardButton(
+                text="🔍 جستجو با آیدی",
+                callback_data="users_search",
+            )
+        ]
+    )
+
+    buttons.append(
+        [
+            InlineKeyboardButton(
+                text="❌ بستن",
+                callback_data="close_message",
+            )
+        ]
+    )
+
+    return InlineKeyboardMarkup(inline_keyboard=buttons), total
 
 
 def account_panel_keyboard():
@@ -2660,7 +3890,8 @@ def xui_inbounds_keyboard(inbounds: list[dict], selected: list[int] | None = Non
     buttons = []
     for item in inbounds:
         icon = "✅" if item["id"] in selected else "⭕️"
-        label = f"{icon} {item['id']} | {item['remark']} | {item['protocol']}:{item['port']}"
+        detail = "" if item.get("protocol") == "group" else f" | {item['protocol']}:{item['port']}"
+        label = f"{icon} {item['remark']}{detail}"
         buttons.append([InlineKeyboardButton(text=label, callback_data=f"xui_inbound_toggle:{item['id']}")])
     buttons.append([InlineKeyboardButton(text="💾 ذخیره دسته‌بندی", callback_data="xui_category_save")])
     buttons.append([InlineKeyboardButton(text="❌ بستن", callback_data="close_message")])
@@ -2864,19 +4095,24 @@ def admin_management_keyboard():
 # دیتابیس کاربران
 # =========================================================
 
-def get_users():
+def get_users(limit: int | None = None, offset: int = 0):
     connection = get_db()
-
-    users = connection.execute(
-        """
-        SELECT *
-        FROM users
-        ORDER BY id DESC
-        """
-    ).fetchall()
-
+    query = "SELECT * FROM users ORDER BY id DESC"
+    params: list = []
+    if limit is not None:
+        query += " LIMIT ? OFFSET ?"
+        params = [int(limit), int(offset)]
+    users = connection.execute(query, params).fetchall()
     connection.close()
     return users
+
+
+def count_users() -> int:
+    connection = get_db()
+    try:
+        return connection.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    finally:
+        connection.close()
 
 
 def get_user(telegram_id: int):
@@ -2939,6 +4175,164 @@ def get_user_approved_orders(telegram_id: int):
 
     connection.close()
     return orders
+
+
+def get_bot_setting(key: str, default: str = "") -> str:
+    connection = get_db()
+    try:
+        row = connection.execute("SELECT value FROM bot_settings WHERE key = ?", (key,)).fetchone()
+    finally:
+        connection.close()
+    return row["value"] if row else default
+
+
+def set_bot_setting(key: str, value: str) -> None:
+    connection = get_db()
+    try:
+        connection.execute(
+            "INSERT INTO bot_settings (key, value, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            (key, value, now_text()),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+RESELLER_PANEL_DEFAULT = (
+    "🏷 <b>پنل نمایندگی</b>\n\n"
+    "با خرید پنل نمایندگی می‌توانی با تخفیف ویژه کانفیگ بفروشی.\n"
+    "برای شروع با پشتیبانی در تماس باش:"
+)
+
+
+def reseller_panel_text() -> str:
+    """The reseller-panel message body; the admin customises it in the panel."""
+    return get_bot_setting("reseller_panel_text", RESELLER_PANEL_DEFAULT)
+
+
+def add_reseller(telegram_id: int, discount_percent: int, note: str | None = None) -> int | None:
+    """Mark a user as a reseller with a percent discount (groundwork)."""
+    connection = get_db()
+    try:
+        cursor = connection.execute(
+            """
+            INSERT INTO resellers (telegram_id, discount_percent, note, active, created_at)
+            VALUES (?, ?, ?, 1, ?)
+            ON CONFLICT(telegram_id) DO UPDATE SET discount_percent=excluded.discount_percent,
+                note=excluded.note, active=1
+            """,
+            (telegram_id, max(0, min(100, int(discount_percent))), note, now_text()),
+        )
+        connection.commit()
+        return cursor.lastrowid
+    finally:
+        connection.close()
+
+
+def reseller_discount(telegram_id: int) -> int:
+    connection = get_db()
+    try:
+        row = connection.execute(
+            "SELECT discount_percent FROM resellers WHERE telegram_id = ? AND active = 1",
+            (telegram_id,),
+        ).fetchone()
+    finally:
+        connection.close()
+    return int(row[0]) if row else 0
+
+
+def price_for_user(telegram_id: int, base_price: float) -> float:
+    """The price a specific user pays; resellers get their discount."""
+    discount = reseller_discount(telegram_id)
+    if not discount:
+        return float(base_price)
+    return round(float(base_price) * (100 - discount) / 100)
+
+
+def enabled_payment_providers() -> list[dict]:
+    """Extra payment gateways (crypto etc.); card is built in and always last."""
+    connection = get_db()
+    try:
+        rows = connection.execute(
+            "SELECT key, title, config_json FROM payment_providers WHERE enabled = 1 ORDER BY id"
+        ).fetchall()
+    finally:
+        connection.close()
+    return [{"key": row["key"], "title": row["title"], "config": json.loads(row["config_json"] or "{}")} for row in rows]
+
+
+def available_payment_methods(builtin_card: bool = True) -> list[str]:
+    methods = [p["key"] for p in enabled_payment_providers()]
+    if builtin_card:
+        methods.append("card")
+    return methods
+
+
+# --- درگاه‌های پرداخت: دموی NowPayments (کریپتو) -----------------------------------
+# الگو بر اساس مستندات درگاه: ساخت invoice با مبلغ/ارز/order_id و آدرس callback،
+# سپس استعلام وضعیت (waiting → confirming → finished) و تأیید IPN با
+# HMAC-SHA512 روی بدنه‌ی مرتب‌شده. چیز قیمتی هاردکد نیست؛ نرخ تبدیل تومان→دلار
+# برای دمو ثابت است و بعداً از تنظیمات provider خوانده می‌شود.
+DEMO_TOMAN_PER_USD = 700_000
+
+
+class NowPaymentsDemoProvider:
+    """Demo crypto-gateway adapter. Runs only against an enabled provider row."""
+
+    def __init__(self, config: dict, transport: httpx.AsyncBaseTransport | None = None):
+        self.config = dict(config)
+        self.base_url = (config.get("base_url") or "https://api.nowpayments.io/v1").rstrip("/")
+        self.api_key = config.get("api_key") or ""
+        self._transport = transport
+
+    def _client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            base_url=self.base_url,
+            headers={"x-api-key": self.api_key},
+            timeout=20.0,
+            transport=self._transport,
+        )
+
+    async def create_invoice(self, amount_toman: float, order_id: str, callback_url: str | None = None) -> dict:
+        price_amount = round(float(amount_toman) / DEMO_TOMAN_PER_USD, 2)
+        payload = {
+            "price_amount": price_amount,
+            "price_currency": self.config.get("price_currency", "usd"),
+            "order_id": order_id,
+        }
+        if callback_url:
+            payload["ipn_callback_url"] = callback_url
+        async with self._client() as client:
+            response = await client.post("/invoice", json=payload)
+            response.raise_for_status()
+            data = response.json()
+        return {
+            "provider_key": "nowpayments",
+            "id": data.get("id") or data.get("payment_id"),
+            "invoice_url": data.get("invoice_url") or data.get("pay_url"),
+            "amount": price_amount,
+            "currency": payload["price_currency"],
+        }
+
+    async def check_status(self, payment_id: str) -> str:
+        async with self._client() as client:
+            response = await client.get(f"/payment/{payment_id}")
+            response.raise_for_status()
+        return response.json().get("payment_status", "unknown")
+
+
+def nowpayments_verify_ipn(body: dict, signature: str | None, ipn_secret: str) -> bool:
+    """Verify an IPN callback: HMAC-SHA512 over the sorted JSON body.
+
+    Handlers must stay idempotent: the gateway may deliver the same event
+    twice and only 'finished' should credit a wallet, once.
+    """
+    if not signature or not ipn_secret:
+        return False
+    payload = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+    expected = hmac.new(ipn_secret.encode(), payload, hashlib.sha512).hexdigest()
+    return hmac.compare_digest(expected, signature)
 
 
 def adjust_balance(
@@ -3040,6 +4434,236 @@ def adjust_balance(
 # دیتابیس محصولات
 # =========================================================
 
+NUMBER_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def parse_number(text: str | None) -> float | None:
+    """A number typed by a customer: Persian or Arabic digits, '.' '٫' '/' or ',' as the decimal mark."""
+    raw = (text or "").strip().translate(NUMBER_DIGITS).replace(" ", "").replace("٬", "").replace("٫", ".").replace("/", ".")
+    if not raw:
+        return None
+    if re.fullmatch(r"\d{1,3}(,\d{3})+(\.\d+)?", raw):
+        raw = raw.replace(",", "")  # 1,000
+    else:
+        raw = raw.replace(",", ".")
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def fa_number(value) -> str:
+    """5 -> ۵, 2.5 -> ۲/۵ (no trailing zeros)."""
+    number = float(value)
+    text = f"{number:,.0f}" if number == int(number) else f"{number:,.2f}".rstrip("0").rstrip(".")
+    return text.translate(FA_DIGITS).replace(".", "/")
+
+
+def is_custom_plan(product) -> bool:
+    """True for a 'کانفیگ دلخواه' row: the customer picks its size and duration."""
+    try:
+        return product["kind"] == "custom"
+    except (KeyError, IndexError, TypeError):
+        return False
+
+
+def _plan_number(value, label: str, *, integer: bool = False, allow_empty: bool = False):
+    """One number from the plan form: Persian digits, '/٫' decimals; None when empty."""
+    if isinstance(value, str):
+        value = value.translate(NUMBER_DIGITS).replace("٫", ".").replace("٬", "").strip()
+    if value is None or value == "":
+        if allow_empty:
+            return None
+        raise ValueError(f"{label} را وارد کن.")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{label} باید عدد باشد.") from None
+    if not math.isfinite(number):
+        raise ValueError(f"{label} باید عدد باشد.")
+    if integer and number != int(number):
+        raise ValueError(f"{label} باید عدد صحیح باشد.")
+    return int(number) if integer else number
+
+
+def _plan_values(
+    name, category_id, min_volume_gb, max_volume_gb, max_days, price_per_gb, discount_percent,
+) -> tuple:
+    """Validated custom-plan fields, or ValueError with a message the admin can act on."""
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("نام کانفیگ دلخواه را بنویس.")
+    try:
+        category_id = int(str(category_id).strip())
+    except (TypeError, ValueError):
+        raise ValueError("دسته‌بندی را انتخاب کن.") from None
+    min_volume = _plan_number(min_volume_gb, "حداقل حجم")
+    max_volume = _plan_number(max_volume_gb, "حداکثر حجم")
+    days = _plan_number(max_days, "حداکثر روز", integer=True)
+    per_gb = _plan_number(price_per_gb, "قیمت هر گیگ")
+    discount = _plan_number(discount_percent, "درصد تخفیف", allow_empty=True) or 0
+    if min_volume <= 0:
+        raise ValueError("حداقل حجم باید بزرگ‌تر از صفر باشد.")
+    if max_volume < min_volume:
+        raise ValueError("حداکثر حجم نمی‌تواند کمتر از حداقل حجم باشد.")
+    if days < 1:
+        raise ValueError("حداکثر روز باید دست‌کم ۱ باشد.")
+    if per_gb <= 0:
+        raise ValueError("قیمت هر گیگ باید بزرگ‌تر از صفر باشد.")
+    if not 0 <= discount <= 100:
+        raise ValueError("درصد تخفیف باید بین ۰ تا ۱۰۰ باشد.")
+    # The discount repeats for every extra 30 days; over a long enough maximum
+    # it would reach or pass 100% and the plan would be sold for nothing.
+    steps = _plan_discount_steps(days)
+    if steps and steps * discount >= 100:
+        raise ValueError("با این حداکثر روز، تخفیف جمع می‌شود و قیمت را صفر می‌کند؛ درصد را کم کن یا حداکثر روز را پایین بیاور.")
+    return name, category_id, round(min_volume, 2), round(max_volume, 2), days, round(per_gb), round(discount, 2)
+
+
+def _plan_category_is_usable(connection, category_id: int) -> bool:
+    category = connection.execute(
+        "SELECT categories.* FROM categories JOIN xui_panels ON xui_panels.id = categories.panel_id "
+        "WHERE categories.id = ? AND categories.active = 1 AND xui_panels.active = 1",
+        (category_id,),
+    ).fetchone()
+    return category is not None and bool(category_inbound_ids(category))
+
+
+PLAN_COLUMNS = "name, duration_days, volume_gb, price, category_id, created_at, kind, price_per_gb, max_volume_gb, max_days, extra_30d_discount_percent"
+
+
+def create_custom_plan(
+    name: str,
+    category_id,
+    min_volume_gb,
+    max_volume_gb,
+    max_days,
+    price_per_gb,
+    discount_percent=None,
+) -> int:
+    """Add a 'کانفیگ دلخواه' item: the customer picks a size and a duration.
+
+    Minimum duration is always one day, so duration_days is stored as 1 and
+    `price` as the smallest package (min volume × price per GB) for displays
+    that expect a price on every row.
+    """
+    name, category_id, min_volume, max_volume, days, per_gb, discount = _plan_values(
+        name, category_id, min_volume_gb, max_volume_gb, max_days, price_per_gb, discount_percent,
+    )
+    connection = get_db()
+    try:
+        if not _plan_category_is_usable(connection, category_id):
+            raise ValueError("دسته‌بندی انتخاب‌شده فعال نیست یا inbound ندارد.")
+        try:
+            cursor = connection.execute(
+                f"""
+                INSERT INTO products ({PLAN_COLUMNS})
+                VALUES (?, 1, ?, ?, ?, ?, 'custom', ?, ?, ?, ?)
+                """,
+                (name, min_volume, custom_plan_price(min_volume, per_gb, 1, discount), category_id, now_text(),
+                 per_gb, max_volume, days, discount),
+            )
+            connection.commit()
+        except sqlite3.IntegrityError:
+            raise ValueError("این نام قبلاً برای محصول یا کانفیگ دیگری استفاده شده است.") from None
+        return int(cursor.lastrowid)
+    finally:
+        connection.close()
+
+
+def update_custom_plan(
+    product_id: int,
+    name: str,
+    category_id,
+    min_volume_gb,
+    max_volume_gb,
+    max_days,
+    price_per_gb,
+    discount_percent=None,
+) -> bool:
+    """Edit a custom plan; past orders keep their own snapshot."""
+    name, category_id, min_volume, max_volume, days, per_gb, discount = _plan_values(
+        name, category_id, min_volume_gb, max_volume_gb, max_days, price_per_gb, discount_percent,
+    )
+    connection = get_db()
+    try:
+        if not _plan_category_is_usable(connection, category_id):
+            raise ValueError("دسته‌بندی انتخاب‌شده فعال نیست یا inbound ندارد.")
+        try:
+            cursor = connection.execute(
+                """
+                UPDATE products
+                SET name = ?, duration_days = 1, volume_gb = ?, price = ?, category_id = ?,
+                    price_per_gb = ?, max_volume_gb = ?, max_days = ?, extra_30d_discount_percent = ?
+                WHERE id = ? AND active = 1 AND kind = 'custom'
+                """,
+                (name, min_volume, custom_plan_price(min_volume, per_gb, 1, discount), category_id,
+                 per_gb, max_volume, days, discount, product_id),
+            )
+            connection.commit()
+        except sqlite3.IntegrityError:
+            raise ValueError("این نام قبلاً برای محصول یا کانفیگ دیگری استفاده شده است.") from None
+        return cursor.rowcount > 0
+    finally:
+        connection.close()
+
+
+def custom_plan_is_complete(plan) -> bool:
+    """False for a plan saved under an older model that lacks the new limits."""
+    if not is_custom_plan(plan):
+        return False
+    try:
+        return plan["max_volume_gb"] is not None and plan["max_days"] is not None and plan["price_per_gb"] is not None
+    except (KeyError, IndexError):
+        return False
+
+
+def _plan_discount_steps(duration_days: int) -> int:
+    """How many 30-day steps lie beyond the first 30 days."""
+    return max(0, (int(duration_days) - 1) // 30)
+
+
+def custom_plan_price(volume_gb, price_per_gb, duration_days, discount_percent=0) -> float:
+    """volume × price per GB, minus the percent once per 30 days beyond the first.
+
+    30 days pays the full amount, 31-60 one discount, 61-90 two, and so on.
+    """
+    total = float(volume_gb) * float(price_per_gb)
+    discount = float(discount_percent or 0)
+    return float(round(total * (1 - min(100.0, _plan_discount_steps(duration_days) * discount) / 100)))
+
+
+def custom_plan_quote(plan, volume_gb, duration_days) -> dict:
+    """The price and its parts, for screens that show how it was reached."""
+    if not custom_plan_is_complete(plan):
+        raise ValueError("این کانفیگ دلخواه هنوز کامل تنظیم نشده است.")
+    volume = _plan_number(volume_gb, "حجم")
+    days = _plan_number(duration_days, "مدت", integer=True)
+    min_volume, max_volume = float(plan["volume_gb"]), float(plan["max_volume_gb"])
+    if not min_volume <= volume <= max_volume:
+        raise ValueError("حجم خارج از بازه‌ی این کانفیگ است.")
+    if not 1 <= days <= int(plan["max_days"]):
+        raise ValueError("مدت خارج از بازه‌ی این کانفیگ است.")
+    per_gb = float(plan["price_per_gb"])
+    discount = float(plan["extra_30d_discount_percent"] or 0)
+    volume_price = round(volume * per_gb)
+    # The discount is taken from the same rounded base the customer is shown, so
+    # 'volume price − discount' always equals the amount on screen.
+    price = custom_plan_price(volume_price, 1, days, discount)
+    return {
+        "volume_price": volume_price,
+        "discount_percent": discount,
+        "discount_amount": volume_price - price,
+        "price": price,
+    }
+
+
+def custom_config_price(plan, volume_gb, duration_days) -> float:
+    """What a custom plan costs for a chosen size and duration."""
+    return float(custom_plan_quote(plan, volume_gb, duration_days)["price"])
+
+
 def create_product(
     name: str,
     duration_days: int,
@@ -3112,6 +4736,9 @@ def update_product(
 
     connection = get_db()
     try:
+        target = connection.execute("SELECT kind FROM products WHERE id = ?", (product_id,)).fetchone()
+        if target is None or target["kind"] != "product":
+            return False  # custom plans are edited through update_custom_plan
         category = connection.execute(
             "SELECT id FROM categories WHERE id=? AND active=1",
             (category_id,),
@@ -3145,7 +4772,7 @@ def get_products():
         """
         SELECT products.*, categories.name AS category_name,
                categories.panel_id, categories.inbound_ids,
-               xui_panels.base_url, xui_panels.api_token,
+               xui_panels.base_url, xui_panels.api_token, xui_panels.panel_type,
                xui_panels.subscription_url
         FROM products
         LEFT JOIN categories ON categories.id = products.category_id
@@ -3168,7 +4795,7 @@ def get_product(product_id: int):
         """
         SELECT products.*, categories.name AS category_name,
                categories.panel_id, categories.inbound_ids,
-               xui_panels.base_url, xui_panels.api_token,
+               xui_panels.base_url, xui_panels.api_token, xui_panels.panel_type,
                xui_panels.subscription_url
         FROM products
         LEFT JOIN categories ON categories.id = products.category_id
@@ -3203,12 +4830,16 @@ def get_xui_panel(panel_id: int):
     return row
 
 
-def create_xui_panel(name: str, base_url: str, api_token: str, subscription_url: str | None = None):
+def create_xui_panel(name: str, base_url: str, api_token: str, subscription_url: str | None = None, panel_type: str = "xui"):
+    """Add a panel of either type; used by the web form and the Telegram flow."""
+    panel_type = (panel_type or "xui").strip().lower()
+    if panel_type not in PANEL_TYPES:
+        raise ValueError("unsupported panel type")
     connection = get_db()
     try:
         cursor = connection.execute(
-            "INSERT INTO xui_panels (name, base_url, api_token, subscription_url, created_at) VALUES (?, ?, ?, ?, ?)",
-            (name.strip(), normalize_xui_base_url(base_url), api_token.strip(), (subscription_url or '').strip() or None, now_text()),
+            "INSERT INTO xui_panels (name, base_url, api_token, subscription_url, created_at, panel_type) VALUES (?, ?, ?, ?, ?, ?)",
+            (name.strip(), normalize_xui_base_url(base_url), api_token.strip(), (subscription_url or '').strip() or None, now_text(), panel_type),
         )
         connection.commit()
         return cursor.lastrowid
@@ -3316,7 +4947,7 @@ def get_category_with_panel(category_id: int):
     connection = get_db()
     row = connection.execute(
         """
-        SELECT categories.*, xui_panels.base_url, xui_panels.api_token,
+        SELECT categories.*, xui_panels.base_url, xui_panels.api_token, xui_panels.panel_type,
                xui_panels.subscription_url AS panel_subscription_url,
                (SELECT subscription_template FROM xui_panel_settings
                 WHERE panel_id = xui_panels.id) AS subscription_template,
@@ -3578,44 +5209,16 @@ def get_trial_settings():
     return row
 
 
-def create_xui_subscription(category, email: str, days: int, volume_gb: float, telegram_id: int | None = None):
-    async def _create():
-        context = dict(category)
-        client = XUIClient(context)
-        inbound_ids = category_inbound_ids(context)
-        if not inbound_ids:
-            raise XUIError("برای تست، inbound انتخاب نشده است.")
-        requested_sub_id = new_sub_id()
-        added = await client.add_client(
-            email=email,
-            total_gb=volume_gb,
-            duration_days=days,
-            telegram_id=telegram_id,
-            inbound_ids=inbound_ids,
-            start_after_first_use=True,
-            sub_id=requested_sub_id,
-        )
-        sub_id = parse_xui_sub_id(added)
-        if not sub_id:
-            try:
-                sub_id = await client.get_client_sub_id(email)
-            except XUIError:
-                pass
-        if not sub_id or str(sub_id) == str(requested_sub_id):
-            try:
-                verified_client = await client.get_client(email)
-                persisted_sub_id = parse_xui_sub_id({"success": True, "obj": verified_client})
-            except XUIError:
-                persisted_sub_id = None
-            if persisted_sub_id:
-                sub_id = persisted_sub_id
-        if not sub_id:
-            raise XUIError("پنل subId نساخت؛ لینک Subscription قابل ارسال نیست.")
-        subscription_url = build_subscription_url(context, sub_id)
-        if not subscription_url:
-            raise XUIError("لینک Subscription نمونهٔ پنل تنظیم نشده است.")
-        return {"success": True, "config": subscription_url, "links": [subscription_url], "sub_id": sub_id, "subscription_url": subscription_url}
-    return asyncio.run(_create())
+async def create_xui_subscription(category, email: str, days: int, volume_gb: float, telegram_id: int | None = None) -> dict:
+    """Create a trial subscription on the panel.
+
+    This is awaited from the Telegram handler. It used to call asyncio.run()
+    from inside the already-running event loop, which raised a RuntimeError
+    and made the free trial fail for every user.
+    """
+    provisioned = await provision_xui_subscription(dict(category), email, days, volume_gb, telegram_id or 0)
+    subscription_url = provisioned["subscription_url"]
+    return {"success": True, "config": subscription_url, "links": [subscription_url], "sub_id": provisioned["sub_id"], "subscription_url": subscription_url, "email": provisioned["email"]}
 
 
 def _extract_subscription_data(context: dict, added: dict, client_data: dict | None = None) -> tuple[str | None, str | None]:
@@ -3623,8 +5226,20 @@ def _extract_subscription_data(context: dict, added: dict, client_data: dict | N
     return (str(sub_id) if sub_id else None, build_subscription_url(context, str(sub_id)) if sub_id else None)
 
 
+def panel_subscription_url(added, context: dict, sub_id) -> str | None:
+    """The customer's subscription link for a freshly created client.
+
+    PasarGuard returns the finished link with the user (subscription_url).
+    3x-ui returns a subId and the link is built from the panel's template.
+    """
+    user = added.get("obj") if isinstance(added, dict) and isinstance(added.get("obj"), dict) else added
+    if isinstance(user, dict) and user.get("subscription_url"):
+        return str(user["subscription_url"])
+    return build_subscription_url(context, sub_id) if sub_id else None
+
+
 async def provision_xui_subscription(context: dict, email: str, days: int, volume_gb: float, telegram_id: int):
-    client = XUIClient(context)
+    client = panel_client(context)
     inbound_ids = category_inbound_ids(context)
     if not inbound_ids:
         raise XUIError("برای این محصول inbound انتخاب نشده است.")
@@ -3647,43 +5262,80 @@ async def provision_xui_subscription(context: dict, email: str, days: int, volum
                 raise XUIError("برای این کاربر نام یکتای بیشتری در پنل پیدا نشد.") from error
     else:
         raise XUIError("ساخت کلاینت در پنل ناموفق بود.")
-    sub_id = parse_xui_sub_id(added)
-    if not sub_id:
-        try:
-            sub_id = await client.get_client_sub_id(email)
-        except XUIError:
-            pass
-    if not sub_id or str(sub_id) == str(requested_sub_id):
-        try:
-            verified_client = await client.get_client(email)
-            persisted_sub_id = parse_xui_sub_id({"success": True, "obj": verified_client})
-        except XUIError:
-            persisted_sub_id = None
-        if persisted_sub_id:
-            sub_id = persisted_sub_id
-    if not sub_id:
-        raise XUIError("پنل subId نساخت؛ لینک Subscription قابل ارسال نیست.")
-    subscription_url = build_subscription_url(context, sub_id)
-    if not subscription_url:
-        raise XUIError("لینک Subscription نمونهٔ پنل تنظیم نشده است.")
+    # From here on the client exists on the panel. Anything that fails must not
+    # leave it behind: the customer would get no link while the panel keeps a
+    # live user nobody in this bot knows about.
+    try:
+        sub_id = parse_xui_sub_id(added)
+        if not sub_id:
+            try:
+                sub_id = await client.get_client_sub_id(email)
+            except XUIError:
+                pass
+        if not sub_id or str(sub_id) == str(requested_sub_id):
+            try:
+                verified_client = await client.get_client(email)
+                persisted_sub_id = parse_xui_sub_id({"success": True, "obj": verified_client})
+            except XUIError:
+                persisted_sub_id = None
+                verified_client = None
+            if persisted_sub_id:
+                sub_id = persisted_sub_id
+            if isinstance(verified_client, dict) and verified_client.get("subscription_url") and isinstance(added, dict):
+                # PasarGuard: the read-back carries the link even if the add response did not.
+                added = {"success": True, "obj": {**(added.get("obj") if isinstance(added.get("obj"), dict) else {}), **verified_client}}
+        if not sub_id:
+            raise XUIError("پنل subId نساخت؛ لینک Subscription قابل ارسال نیست.")
+        subscription_url = panel_subscription_url(added, context, sub_id)
+        if not subscription_url:
+            raise XUIError("لینک Subscription نمونهٔ پنل تنظیم نشده است.")
+    except Exception:
+        await remove_orphan_client(client, email)
+        raise
     return {"links": [subscription_url], "sub_id": sub_id, "subscription_url": subscription_url, "email": email}
 
 
-def save_trial_claim(telegram_id: int, config: str):
+async def remove_orphan_client(client, email: str) -> None:
+    """Best effort: delete a client that was created but could not be delivered."""
+    try:
+        await client.delete_client(email)
+        print(f"Removed panel client {email!r} after a failed provisioning step.", flush=True)
+    except Exception as cleanup_error:
+        print(f"Could not remove panel client {email!r} after a failed provisioning step: {cleanup_error}", flush=True)
+
+
+def save_trial_claim(telegram_id: int, config: str) -> bool:
+    """Reserve the trial atomically.
+
+    Returns False when the row already exists, so two racing taps can never
+    both pass the has_claimed_trial() pre-check and both provision.
+    """
     connection = get_db()
     try:
         connection.execute(
-            "INSERT INTO trial_claims (telegram_id, config, claimed_at) VALUES (?, ?, ?)",
+            "INSERT INTO trial_claims (telegram_id, config, claimed_at, status) VALUES (?, ?, ?, 'active')",
             (telegram_id, config, now_text()),
         )
         connection.commit()
+        return True
     except sqlite3.IntegrityError:
         connection.rollback()
+        return False
     finally:
         connection.close()
 
 
-def claim_trial(telegram_id: int):
+def release_trial_claim(telegram_id: int) -> None:
+    """Undo a reservation whose provisioning or delivery failed."""
+    connection = get_db()
+    try:
+        connection.execute("DELETE FROM trial_claims WHERE telegram_id = ?", (telegram_id,))
+        connection.commit()
+    finally:
+        connection.close()
+
+
+async def claim_trial(telegram_id: int):
     """Create a panel-backed trial; manual trial inventory is disabled."""
     setting = get_trial_settings()
     if not setting or not setting["active"] or not setting["category_id"]:
@@ -3697,7 +5349,7 @@ def claim_trial(telegram_id: int):
     if existing:
         return {"success": False, "message": "شما قبلاً از تست رایگان استفاده کرده‌اید."}
     email = f"trial_{telegram_id}_{secrets.token_hex(3)}"
-    result = create_xui_subscription(category, email, int(setting["duration_days"]), float(setting["volume_gb"]), telegram_id=telegram_id)
+    result = await create_xui_subscription(category, email, int(setting["duration_days"]), float(setting["volume_gb"]), telegram_id=telegram_id)
     subscription_url = result.get("subscription_url") or result.get("config")
     save_trial_claim(telegram_id, subscription_url)
     return {"success": True, "config": subscription_url, "subscription_url": subscription_url, "sub_id": result.get("sub_id"), "xui_email": email}
@@ -3717,7 +5369,8 @@ def get_order(order_id: int):
             products.name AS product_name,
             products.duration_days,
             products.volume_gb,
-            products.price,
+            orders.amount AS price,
+            products.price AS product_price,
             products.category_id,
             categories.name AS category_name,
             categories.panel_id,
@@ -3760,6 +5413,46 @@ def get_active_order(telegram_id: int, product_id: int):
     return order
 
 
+def has_plan_order_under_review(telegram_id: int, product_id: int) -> bool:
+    """True while a receipt for this custom plan is waiting for the admins."""
+    connection = get_db()
+    try:
+        row = connection.execute(
+            """
+            SELECT 1 FROM orders
+            WHERE telegram_id = ? AND product_id = ? AND status = 'pending_admin'
+              AND expires_at > ?
+            LIMIT 1
+            """,
+            (telegram_id, product_id, now_text()),
+        ).fetchone()
+    finally:
+        connection.close()
+    return row is not None
+
+
+def cancel_open_plan_orders(telegram_id: int, product_id: int) -> int:
+    """Cancel the customer's still-unpaid orders for one custom plan.
+
+    Used when the same plan is ordered again with another size. Only
+    'pending_payment' orders are cancelled: one whose receipt is already
+    waiting for the admins stays, and the caller then returns it.
+    """
+    connection = get_db()
+    try:
+        cursor = connection.execute(
+            """
+            UPDATE orders SET status = 'cancelled'
+            WHERE telegram_id = ? AND product_id = ? AND status = 'pending_payment'
+            """,
+            (telegram_id, product_id),
+        )
+        connection.commit()
+        return cursor.rowcount
+    finally:
+        connection.close()
+
+
 def expire_unpaid_orders(telegram_id: int, product_id: int) -> int:
     """Close stale unpaid orders before creating a new order."""
     connection = get_db()
@@ -3780,11 +5473,30 @@ def expire_unpaid_orders(telegram_id: int, product_id: int) -> int:
 def create_order(
     telegram_id: int,
     product_id: int,
+    duration_days: int | None = None,
+    volume_gb: float | None = None,
 ):
     product = get_product(product_id)
 
     if product is None:
         return None, "محصول پیدا نشد."
+
+    if is_custom_plan(product) and (duration_days is None or volume_gb is None):
+        # A plan has no fixed size: selling it "as is" would hand out the
+        # minimum package for the base price without the customer choosing it.
+        return None, "برای کانفیگ دلخواه اول حجم و مدت را انتخاب کن."
+
+    if is_custom_plan(product):
+        final_duration = int(duration_days)
+        final_volume = float(volume_gb)
+        try:
+            amount = custom_config_price(product, final_volume, final_duration)
+        except ValueError:
+            return None, "حجم یا مدت انتخاب‌شده در بازه‌ی این کانفیگ دلخواه نیست؛ دوباره از اول انتخاب کن."
+    else:
+        final_duration = int(product["duration_days"]) if product["duration_days"] is not None else 0
+        final_volume = float(product["volume_gb"]) if product["volume_gb"] is not None else 0.0
+        amount = float(product["price"])
 
     if product["category_id"] is None and get_stock(product_id) <= 0:
         return None, "موجودی محصول تمام شده است."
@@ -3794,10 +5506,26 @@ def create_order(
         product_id,
     )
 
-    if old_order:
+    if old_order and (
+        not is_custom_plan(product)
+        or (int(old_order["duration_days"]), float(old_order["volume_gb"]), float(old_order["amount"]))
+        == (final_duration, final_volume, float(amount))
+    ):
         return old_order, None
 
-    expire_unpaid_orders(telegram_id, product_id)
+    if is_custom_plan(product) and has_plan_order_under_review(telegram_id, product_id):
+        # Their receipt for this plan is already with the admins. A second live
+        # order for the same plan could be approved too and provision twice.
+        return None, (
+            "رسیدِ سفارش قبلی همین کانفیگ هنوز در حال بررسی است. "
+            "بعد از نتیجه‌ی آن می‌توانی دوباره با حجم و مدت دلخواه سفارش بدهی."
+        )
+
+    if is_custom_plan(product):
+        # The earlier unpaid order is for a package the customer no longer
+        # wants. Keeping it would leave two live orders with two amounts for
+        # one plan, and the old payment button would still charge the old one.
+        cancel_open_plan_orders(telegram_id, product_id)
 
     created_at = datetime.now()
 
@@ -3826,15 +5554,15 @@ def create_order(
         (
             telegram_id,
             product_id,
-            float(product["price"]),
+            amount,
             created_at.isoformat(
                 timespec="seconds"
             ),
             expires_at.isoformat(
                 timespec="seconds"
             ),
-            int(product["duration_days"]) if product["duration_days"] is not None else 0,
-            float(product["volume_gb"]) if product["volume_gb"] is not None else 0.0,
+            final_duration,
+            final_volume,
         ),
     )
 
@@ -3941,20 +5669,62 @@ def get_latest_waiting_order(
     return order
 
 
-def get_expired_orders():
+def requeue_stale_provisioning_orders() -> int:
+    """Hand orders stuck in 'provisioning' back to the admin queue.
+
+    A crash or restart between the two panel calls leaves the order in
+    'provisioning' forever: approve/reject/cancel all refuse that status and
+    the user cannot start a new order. Anything older than
+    PROVISIONING_STALE_MINUTES is treated as abandoned.
+    """
+    cutoff = (datetime.now() - timedelta(minutes=PROVISIONING_STALE_MINUTES)).isoformat(timespec="seconds")
     connection = get_db()
-    orders = connection.execute(
-        """
-        SELECT id
-        FROM orders
-        WHERE status = 'pending_admin'
-        AND expires_at <= ?
-        ORDER BY id ASC
-        """,
-        (now_text(),),
-    ).fetchall()
-    connection.close()
-    return orders
+    try:
+        cursor = connection.execute(
+            """
+            UPDATE orders
+            SET status = 'pending_admin'
+            WHERE status = 'provisioning'
+              AND approved_at IS NOT NULL AND approved_at <= ?
+            """,
+            (cutoff,),
+        )
+        connection.commit()
+        return cursor.rowcount
+    finally:
+        connection.close()
+
+
+def _rows_past_deadline(table: str):
+    """pending_admin rows of `table` whose deadline has passed."""
+    connection = get_db()
+    try:
+        return connection.execute(
+            f"""
+            SELECT id
+            FROM {table}
+            WHERE status = 'pending_admin'
+            AND expires_at <= ?
+            ORDER BY id ASC
+            """,
+            (now_text(),),
+        ).fetchall()
+    finally:
+        connection.close()
+
+
+def get_expired_orders():
+    """Orders the auto-approve worker may approve.
+
+    Empty unless AUTO_APPROVE_UNREVIEWED is on: an unreviewed receipt is not
+    proof of payment.
+    """
+    return _rows_past_deadline("orders") if AUTO_APPROVE_UNREVIEWED else []
+
+
+def get_expired_topups():
+    """Top-ups the auto-approve worker may credit (same opt-in as orders)."""
+    return _rows_past_deadline("topup_requests") if AUTO_APPROVE_UNREVIEWED else []
 
 
 def approve_manual_order(
@@ -4104,7 +5874,7 @@ def approve_manual_order(
             "product_name": order["product_name"],
             "duration_days": duration_days,
             "volume_gb": volume_gb,
-            "price": order["price"],
+            "price": order["amount"],
             "config": inventory["config"],
         }
 
@@ -4123,7 +5893,7 @@ def _xui_order_context(order_id: int):
         SELECT orders.*, products.name AS product_name, products.duration_days,
                products.volume_gb, products.price, products.category_id,
                categories.inbound_ids, categories.panel_id,
-               xui_panels.base_url, xui_panels.api_token,
+               xui_panels.base_url, xui_panels.api_token, xui_panels.panel_type,
                xui_panels.subscription_url AS panel_subscription_url,
                (SELECT subscription_template FROM xui_panel_settings
                 WHERE panel_id = xui_panels.id) AS subscription_template
@@ -4368,7 +6138,7 @@ def pay_order_with_wallet(order_id: int):
             "product_name": order["product_name"],
             "duration_days": order["duration_days"],
             "volume_gb": order["volume_gb"],
-            "price": order["price"],
+            "price": order["amount"],
             "config": inventory["config"],
         }
     except Exception:
@@ -4538,24 +6308,6 @@ def cancel_topup(
 
     connection.close()
     return cancelled
-
-
-def get_expired_topups():
-    connection = get_db()
-
-    topups = connection.execute(
-        """
-        SELECT id
-        FROM topup_requests
-        WHERE status = 'pending_admin'
-        AND expires_at <= ?
-        ORDER BY id ASC
-        """,
-        (now_text(),),
-    ).fetchall()
-
-    connection.close()
-    return topups
 
 
 def approve_topup(
@@ -4787,6 +6539,30 @@ async def send_subscription_to_user(telegram_id: int, title: str, links: list[st
     )
 
 
+async def deliver_product_safely(result: dict) -> bool:
+    """Deliver a paid subscription; never let a Telegram delivery error escape.
+
+    By the time this runs the customer has paid and the panel user exists.
+    If the message cannot be sent (user blocked the bot, chat gone, network),
+    they must still be told where to find their subscription.
+    """
+    try:
+        await send_product_to_user(result)
+        return True
+    except Exception as error:
+        print(f"Could not deliver subscription for order of user {result.get('telegram_id')}: {type(error).__name__}: {error}", flush=True)
+        try:
+            await bot.send_message(
+                result["telegram_id"],
+                "✅ اشتراک شما ساخته شد، ولی نمایش لینک با خطا روبه‌رو شد.\n"
+                "از دکمه «📦 اشتراک‌های من» لینک اتصال را بگیر؛ اگر دیده نشد، یک‌بار ربات را باز کن.",
+                reply_markup=get_main_keyboard(),
+            )
+        except Exception as retry_error:
+            print(f"Could not reach user {result.get('telegram_id')} about their subscription: {retry_error}", flush=True)
+        return False
+
+
 async def send_product_to_user(result: dict):
     if result.get("subscription_url"):
         await send_subscription_to_user(
@@ -4826,17 +6602,13 @@ async def send_product_to_user(result: dict):
 # ارسال رسید برای ادمین‌ها
 # =========================================================
 
-async def send_order_to_admins(
-    order_id: int,
-):
-    order = get_order(order_id)
+def order_admin_caption(order) -> str:
+    """The text admins get with a payment receipt.
 
-    if order is None:
-        return
-
+    Shows what the customer actually bought: for a custom plan that is the
+    size and duration they chose, which live on the order row.
+    """
     username_text = "بدون یوزرنیم"
-
-    user = None
 
     connection = get_db()
 
@@ -4860,7 +6632,7 @@ async def send_order_to_admins(
         order["proof_text"] or "بدون توضیح"
     )
 
-    admin_text = (
+    return (
         "💳 <b>رسید پرداخت جدید</b>\n\n"
         f"🧾 شماره سفارش: "
         f"<code>{order['id']}</code>\n"
@@ -4869,7 +6641,9 @@ async def send_order_to_admins(
         f"👤 یوزرنیم: {username_text}\n"
         f"📦 محصول: "
         f"<b>{html.escape(order['product_name'])}</b>\n"
-        f"💰 مبلغ: <b>{order['price']:,.0f}</b> تومان\n"
+        f"⏳ مدت: <b>{order['duration_days']}</b> روز\n"
+        f"📊 حجم: <b>{order['volume_gb']}</b> گیگ\n"
+        f"💰 مبلغ: <b>{order['amount']:,.0f}</b> تومان\n"
         f"🔗 نوع اتصال: "
         f"{'خودکار از پنل' if order['category_id'] else 'دستی'}\n"
         f"📝 توضیحات رسید:\n{proof_text}\n\n"
@@ -4877,7 +6651,18 @@ async def send_order_to_admins(
         f"<code>{order['expires_at']}</code>"
     )
 
-    for admin_id in ADMIN_IDS:
+
+async def send_order_to_admins(
+    order_id: int,
+):
+    order = get_order(order_id)
+
+    if order is None:
+        return
+
+    admin_text = order_admin_caption(order)
+
+    for admin_id in admin_ids_for_notifications():
         try:
             if (
                 order["proof_type"] == "photo"
@@ -4976,7 +6761,7 @@ async def send_backup_to_admins(caption: str):
             error,
         )
 
-        for admin_id in ADMIN_IDS:
+        for admin_id in admin_ids_for_notifications():
             try:
                 await bot.send_message(
                     admin_id,
@@ -4995,7 +6780,7 @@ async def send_backup_to_admins(caption: str):
         int(backup_path.stat().st_size / 1024),
     )
 
-    for admin_id in ADMIN_IDS:
+    for admin_id in admin_ids_for_notifications():
         try:
             await bot.send_document(
                 chat_id=admin_id,
@@ -5012,17 +6797,27 @@ async def send_backup_to_admins(caption: str):
             break
 
 
+def backup_caption(stamp: str, interval_hours: int) -> str:
+    """The caption under an automatic backup file: the schedule in plain words."""
+    if interval_hours % 24 == 0:
+        days = interval_hours // 24
+        schedule = "هر روز یک‌بار" if days == 1 else f"هر {fa_number(days)} روز یک‌بار"
+    else:
+        schedule = f"هر {fa_number(interval_hours)} ساعت"
+    return (
+        "💾 <b>بک‌آپ خودکار دیتابیس</b>\n\n"
+        f"🕐 زمان: {stamp}\n"
+        f"🔄 {schedule}"
+    )
+
+
 async def backup_worker():
     while True:
         await asyncio.sleep(
             BACKUP_INTERVAL_HOURS * 3600
         )
 
-        await send_backup_to_admins(
-            "💾 <b>بک‌آپ خودکار دیتابیس</b>\n\n"
-            f"🕐 زمان: {now_text()}\n"
-            f"🔄 هر {BACKUP_INTERVAL_HOURS} ساعت"
-        )
+        await send_backup_to_admins(backup_caption(now_text(), BACKUP_INTERVAL_HOURS))
 
 
 # =========================================================
@@ -5032,6 +6827,12 @@ async def backup_worker():
 async def auto_approve_worker():
     while True:
         try:
+            requeued = requeue_stale_provisioning_orders()
+            if requeued:
+                print(f"Requeued {requeued} stuck provisioning order(s) for admin review.", flush=True)
+                await notify_admins(
+                    f"♻️ {requeued} سفارش که موقع ساخت در پنل گیر کرده بود، دوباره به صف بررسی ادمین برگشت.",
+                )
             expired_orders = get_expired_orders()
 
             for item in expired_orders:
@@ -5065,9 +6866,8 @@ async def auto_approve_worker():
 
                     await bot.send_message(
                         result["telegram_id"],
-                        "⏱ چون ادمین تا پایان زمان تعیین‌شده "
-                        "رسید را بررسی نکرد، سفارش شما "
-                        "به‌صورت خودکار تأیید شد.",
+                        "⏱ چون رسید تا پایان زمان تعیین‌شده بررسی نشد، "
+                        "سفارش شما به‌صورت خودکار تأیید شد.",
                     )
 
                 except Exception as error:
@@ -5076,7 +6876,7 @@ async def auto_approve_worker():
                         error,
                     )
 
-                for admin_id in ADMIN_IDS:
+                for admin_id in admin_ids_for_notifications():
                     try:
                         await bot.send_message(
                             admin_id,
@@ -5104,9 +6904,8 @@ async def auto_approve_worker():
                 try:
                     await bot.send_message(
                         result["telegram_id"],
-                        "⏱ چون ادمین تا پایان زمان تعیین‌شده "
-                        "رسید را بررسی نکرد، شارژ کیف پول شما "
-                        "به‌صورت خودکار تأیید شد.\n\n"
+                        "⏱ چون رسید تا پایان زمان تعیین‌شده بررسی نشد، "
+                        "شارژ کیف پول شما به‌صورت خودکار تأیید شد.\n\n"
                         f"💰 مبلغ: "
                         f"<b>{result['amount']:,.0f}</b> تومان\n"
                         f"👛 موجودی جدید: "
@@ -5121,7 +6920,7 @@ async def auto_approve_worker():
                         error,
                     )
 
-                for admin_id in ADMIN_IDS:
+                for admin_id in admin_ids_for_notifications():
                     try:
                         await bot.send_message(
                             admin_id,
@@ -5242,11 +7041,21 @@ async def start_handler(
         )
         return
 
-    await message.answer(
-        "سلام 👋\n"
-        "به ربات فروش اشتراک خوش آمدی.",
-        reply_markup=get_main_keyboard(),
-    )
+    # Everyone sees the shop, including admins: they need to see what customers see.
+    text = welcome_text(message.from_user.first_name or "")
+    if is_admin(message.from_user.id):
+        text += "\n\n🛠 پنل مدیریت: /admin"
+    await message.answer(text, reply_markup=get_main_keyboard(), parse_mode="HTML")
+
+
+@dp.message(Command("help"))
+async def help_handler(message: Message, state: FSMContext):
+    await state.clear()
+    save_user(message.from_user)
+    text = help_text()
+    if is_admin(message.from_user.id):
+        text += "\n\n🛠 مدیریت: /admin"
+    await message.answer(text, reply_markup=get_main_keyboard(), parse_mode="HTML")
 
 
 # =========================================================
@@ -5267,12 +7076,12 @@ async def admin_handler(
     await state.clear()
 
     await message.answer(
-        "🛠 پنل مدیریت",
+        f"🛠 پنل مدیریت {brand_name()}\n{auto_approve_mode_text()}",
         reply_markup=admin_keyboard,
     )
 
 
-@dp.message(F.text == "🔙 خروج از پنل")
+@dp.message(F.text == "🔙 خروج")
 async def exit_admin_handler(
     message: Message,
     state: FSMContext,
@@ -5286,6 +7095,22 @@ async def exit_admin_handler(
         "از پنل مدیریت خارج شدی.",
         reply_markup=get_main_keyboard(),
     )
+
+
+@dp.message(F.text == "⚙️ بیشتر")
+async def admin_more_handler(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await state.clear()
+    await message.answer("⚙️ ابزارهای بیشتر", reply_markup=admin_more_keyboard)
+
+
+@dp.message(F.text == "🔙 پنل مدیریت")
+async def admin_back_to_main_handler(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await state.clear()
+    await message.answer(f"🛠 پنل مدیریت {brand_name()}\n{auto_approve_mode_text()}", reply_markup=admin_keyboard)
 
 
 @dp.message(F.text == "❌ لغو")
@@ -5406,8 +7231,12 @@ async def product_edit_callback(callback: CallbackQuery, state: FSMContext):
     except ValueError:
         await callback.answer("شناسه محصول نامعتبر است.", show_alert=True); return
     product = get_product(product_id)
-    if product is None:
-        await callback.answer("محصول فعال پیدا نشد.", show_alert=True); return
+    if product is None or is_custom_plan(product):
+        await callback.answer(
+            "محصول فعال پیدا نشد." if product is None else
+            "کانفیگ دلخواه از ربات ویرایش نمی‌شود؛ از وب‌پنل، بخش محصولات، ✏️ ویرایش را بزن.",
+            show_alert=True,
+        ); return
     await state.clear(); await state.update_data(edit_product_id=product_id, edit_product_category_id=product["category_id"])
     await state.set_state(AdminStates.waiting_product_edit_name)
     await callback.message.answer(f"نام جدید محصول را بفرست. مقدار فعلی: {html.escape(product['name'])}", reply_markup=cancel_keyboard, parse_mode="HTML")
@@ -5418,6 +7247,10 @@ async def product_edit_callback(callback: CallbackQuery, state: FSMContext):
 async def receive_product_edit_name(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id): return
     name = (message.text or "").strip()
+    if name == "❌ لغو":
+        await state.clear()
+        await message.answer("لغو شد؛ تغییری ذخیره نشد.", reply_markup=admin_more_keyboard)
+        return
     if not name: await message.answer("نام نمی‌تواند خالی باشد."); return
     await state.update_data(edit_product_name=name); await state.set_state(AdminStates.waiting_product_edit_days)
     await message.answer("مدت جدید را برحسب روز بفرست:", reply_markup=cancel_keyboard)
@@ -5482,7 +7315,7 @@ async def admin_back_callback(callback: CallbackQuery):
     await callback.message.answer("پنل مدیریت:", reply_markup=admin_keyboard)
 
 
-@dp.message(F.text == "🛍 مدیریت محصولات")
+@dp.message(F.text == "🛍 محصولات")
 async def product_management_start(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
@@ -5773,9 +7606,24 @@ async def stock_product_callback(
         return
 
     await state.clear()
+    if is_custom_plan(product):
+        await callback.message.answer(
+            f"🧩 <b>{html.escape(product['name'])}</b> یک کانفیگ دلخواه است و موجودی دستی ندارد.\n"
+            f"{custom_plan_rules_text(product)}\n"
+            "برای تغییر آن از وب‌پنل، بخش محصولات، ✏️ ویرایش را بزن.",
+            reply_markup=admin_keyboard,
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+    try:
+        panel_type = product["panel_type"]
+    except (KeyError, IndexError):
+        panel_type = "xui"
+    panel_word = "پاسارگارد" if panel_type == "pasarguard" else "3x-ui"
     await callback.message.answer(
         "🌐 این محصول پنلی است و موجودی دستی ندارد.\n"
-        "کلاینت هنگام پرداخت از پنل 3x-ui ساخته می‌شود.",
+        f"کلاینت هنگام پرداخت از پنل {panel_word} ساخته می‌شود.",
         reply_markup=admin_keyboard,
     )
     await callback.answer()
@@ -5855,7 +7703,7 @@ def save_trial_settings(category_id: int | None, duration_days: int = 1, volume_
     connection.close()
 
 
-@dp.message(F.text == "⚙️ تنظیم تست پنلی")
+@dp.message(F.text == "🧪 تست رایگان")
 async def trial_panel_settings_start(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
@@ -5987,7 +7835,7 @@ async def receive_trial_configs(
 # بک‌آپ دستی دیتابیس
 # =========================================================
 
-@dp.message(F.text == "💾 بک‌آپ دیتابیس")
+@dp.message(F.text == "💾 بک‌آپ")
 async def manual_backup_handler(
     message: Message,
 ):
@@ -5996,7 +7844,7 @@ async def manual_backup_handler(
 
     await message.answer(
         "⏳ در حال تهیه بک‌آپ...",
-        reply_markup=admin_keyboard,
+        reply_markup=admin_more_keyboard,
     )
 
     await send_backup_to_admins(
@@ -6015,7 +7863,7 @@ def set_trial_category_keyboard():
     return trial_settings_keyboard()
 
 
-@dp.message(F.text == "🛡 مدیریت ادمین‌ها")
+@dp.message(F.text == "🛡 ادمین‌ها")
 async def admin_management_start(
     message: Message,
     state: FSMContext,
@@ -6027,7 +7875,7 @@ async def admin_management_start(
         await message.answer(
             "⛔ فقط سوپرادمین‌ها (ادمین‌های اصلی تنظیم‌شده "
             "در فایل .env) به این بخش دسترسی دارند.",
-            reply_markup=admin_keyboard,
+            reply_markup=admin_more_keyboard,
         )
         return
 
@@ -6103,7 +7951,7 @@ async def receive_new_admin_id(
     if is_admin(new_admin_id):
         await message.answer(
             "این کاربر همین الان هم ادمین است.",
-            reply_markup=admin_keyboard,
+            reply_markup=admin_more_keyboard,
         )
         return
 
@@ -6115,14 +7963,14 @@ async def receive_new_admin_id(
     if not added:
         await message.answer(
             "❌ خطا در افزودن ادمین.",
-            reply_markup=admin_keyboard,
+            reply_markup=admin_more_keyboard,
         )
         return
 
     await message.answer(
         f"✅ کاربر <code>{new_admin_id}</code> به عنوان "
         "ادمین اضافه شد.",
-        reply_markup=admin_keyboard,
+        reply_markup=admin_more_keyboard,
         parse_mode="HTML",
     )
 
@@ -6192,7 +8040,7 @@ async def receive_remove_admin_id(
             "⛔ این کاربر سوپرادمین است و از طریق ربات "
             "قابل حذف نیست. برای حذف باید از فایل .env "
             "اقدام کنی.",
-            reply_markup=admin_keyboard,
+            reply_markup=admin_more_keyboard,
         )
         return
 
@@ -6201,14 +8049,14 @@ async def receive_remove_admin_id(
     if not removed:
         await message.answer(
             "این کاربر در لیست ادمین‌های اضافه‌شده نبود.",
-            reply_markup=admin_keyboard,
+            reply_markup=admin_more_keyboard,
         )
         return
 
     await message.answer(
         f"✅ دسترسی ادمین کاربر "
         f"<code>{target_id}</code> حذف شد.",
-        reply_markup=admin_keyboard,
+        reply_markup=admin_more_keyboard,
         parse_mode="HTML",
     )
 
@@ -6221,7 +8069,7 @@ async def receive_remove_admin_id(
         pass
 
 
-@dp.message(F.text == "🌐 مدیریت پنل‌های VPN")
+@dp.message(F.text == "🌐 پنل‌ها")
 async def xui_management_start(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
@@ -6270,6 +8118,28 @@ async def xui_panel_add_callback(callback: CallbackQuery, state: FSMContext):
     if not is_super_admin(callback.from_user.id):
         await callback.answer("فقط سوپرادمین مجاز است.", show_alert=True)
         return
+    await state.set_state(AdminStates.waiting_panel_type)
+    await callback.message.answer(
+        "نوع پنل را انتخاب کن:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="3x-ui", callback_data="xui_panel_type:xui"),
+             InlineKeyboardButton(text="PasarGuard", callback_data="xui_panel_type:pasarguard")],
+            [InlineKeyboardButton(text="❌ لغو", callback_data="cancel_flow")],
+        ]),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("xui_panel_type:"))
+async def xui_panel_type_callback(callback: CallbackQuery, state: FSMContext):
+    if not is_super_admin(callback.from_user.id):
+        await callback.answer("فقط سوپرادمین مجاز است.", show_alert=True)
+        return
+    panel_type = callback.data.split(":", 1)[1]
+    if panel_type not in PANEL_TYPES:
+        await callback.answer("نوع پنل معتبر نیست.", show_alert=True)
+        return
+    await state.update_data(panel_type=panel_type)
     await state.set_state(AdminStates.waiting_panel_name)
     await callback.message.answer("نام پنل را ارسال کن:", reply_markup=cancel_keyboard)
     await callback.answer()
@@ -6295,6 +8165,11 @@ async def receive_panel_url(message: Message, state: FSMContext):
         await message.answer("آدرس باید با http:// یا https:// شروع شود.")
         return
     await state.update_data(panel_url=url)
+    if (await state.get_data()).get("panel_type") == "pasarguard":
+        # PasarGuard returns each user's own subscription link; there is no template to ask for.
+        await state.set_state(AdminStates.waiting_panel_token)
+        await message.answer("API Key پنل را ارسال کن (با pg_key_ شروع می‌شود). این پیام بعد از دریافت حذف می‌شود.", reply_markup=cancel_keyboard)
+        return
     await state.set_state(AdminStates.waiting_panel_subscription_url)
     await message.answer(
         "لینک Subscription نمونه همین پنل را ارسال کن تا برای هر کاربر لینک اشتراک ساخته شود.\n"
@@ -6334,13 +8209,15 @@ async def receive_panel_token(message: Message, state: FSMContext):
         pass
     await message.answer("⏳ توکن دریافت شد؛ در حال تست اتصال و ثبت پنل...")
     try:
-        inbounds = await XUIClient({"base_url": data["panel_url"], "api_token": token}).list_inbounds()
+        # The type must travel with the credentials: without it the factory builds the
+        # 3x-ui client, the pre-save connection test fails for PasarGuard, and nothing is saved.
+        inbounds = await panel_client({"base_url": data["panel_url"], "api_token": token, "panel_type": data.get("panel_type", "xui")}).list_inbounds()
     except XUIError as error:
         await message.answer(f"❌ تست اتصال پنل ناموفق بود: {error}")
         return
     panel_id = create_xui_panel(
         data["panel_name"], data["panel_url"], token,
-        data.get("panel_subscription_url"),
+        data.get("panel_subscription_url"), panel_type=data.get("panel_type", "xui"),
     )
     await state.clear()
     if panel_id is None:
@@ -6348,7 +8225,7 @@ async def receive_panel_token(message: Message, state: FSMContext):
         return
     await message.answer(
         "✅ پنل با موفقیت ثبت و تست شد.\n"
-        f"📋 تعداد inboundهای قابل استفاده: {len(inbounds)}",
+        + (f"📋 گروه‌های قابل استفاده: {len(inbounds)}" if data.get("panel_type") == "pasarguard" else f"📋 تعداد inboundهای قابل استفاده: {len(inbounds)}"),
         reply_markup=admin_keyboard,
     )
 
@@ -6385,13 +8262,14 @@ async def xui_category_panel_callback(callback: CallbackQuery, state: FSMContext
         await callback.answer("پنل پیدا نشد.", show_alert=True)
         return
     try:
-        inbounds = await XUIClient(panel).list_inbounds()
+        inbounds = await panel_client(panel).list_inbounds()
     except XUIError as error:
         await callback.answer(str(error), show_alert=True)
         return
     await state.update_data(category_panel_id=panel_id, category_inbounds=inbounds, selected_inbounds=[])
     await state.set_state(AdminStates.waiting_category_inbounds)
-    await callback.message.answer("یک یا چند inbound را انتخاب کن:", reply_markup=xui_inbounds_keyboard(inbounds))
+    what = "گروه" if panel_type_of(panel) == "pasarguard" else "inbound"
+    await callback.message.answer(f"یک یا چند {what} را انتخاب کن:", reply_markup=xui_inbounds_keyboard(inbounds))
     await callback.answer()
 
 
@@ -6425,6 +8303,16 @@ async def xui_category_save_callback(callback: CallbackQuery, state: FSMContext)
     await callback.answer()
 
 
+
+
+@dp.callback_query(F.data == "cancel_flow")
+async def cancel_flow_callback(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    try:
+        await callback.message.edit_text("لغو شد.")
+    except Exception:
+        pass
+    await callback.answer()
 
 
 @dp.callback_query(F.data == "noop")
@@ -6479,12 +8367,12 @@ async def xui_panel_view_callback(callback: CallbackQuery):
         await callback.answer("پنل پیدا نشد.", show_alert=True)
         return
     try:
-        server_status = await XUIClient(panel).get_server_status()
+        server_status = await panel_client(panel).get_server_status()
         status_text = "✅ <b>وضعیت اتصال: آنلاین</b>\n" + format_server_status(server_status)
     except XUIError as error:
         status_text = f"❌ <b>وضعیت اتصال: آفلاین/خطادار</b>\n{html.escape(str(error))}"
     try:
-        inbounds = await XUIClient(panel).list_inbounds()
+        inbounds = await panel_client(panel).list_inbounds()
         inbound_text = "\n".join(f"• {row['id']} — {row['remark']} ({row['protocol']}:{row['port']})" for row in inbounds)
         text = f"🌐 <b>{html.escape(panel['name'])}</b>\n\n{status_text}\n\n📡 Inboundها:\n{inbound_text or '—'}"
     except XUIError as error:
@@ -6583,7 +8471,7 @@ async def xui_category_view_callback(callback: CallbackQuery):
 
 
 
-@dp.message(F.text == "🎬 مدیریت آموزش اتصال")
+@dp.message(F.text == "🎬 آموزش اتصال")
 async def tutorial_admin_start(
     message: Message,
     state: FSMContext,
@@ -6747,7 +8635,7 @@ async def receive_tutorial_video_link(
 
         await message.answer(
             "خطا: اطلاعات کلاینت پیدا نشد. دوباره تلاش کن.",
-            reply_markup=admin_keyboard,
+            reply_markup=admin_more_keyboard,
         )
         return
 
@@ -6804,7 +8692,7 @@ async def receive_tutorial_video_link(
         f"✅ ویدیوی آموزش «{os_data['label']} - "
         f"{client_label}» ثبت شد.\n\n"
         "پیام بالا برای تست به‌صورت پیش‌نمایش برایت ارسال شد.",
-        reply_markup=admin_keyboard,
+        reply_markup=admin_more_keyboard,
     )
 
 
@@ -6830,6 +8718,11 @@ async def products_report(
         text += (
             f"🆔 شناسه: <code>{product['id']}</code>\n"
             f"🛍 نام: <b>{html.escape(product['name'])}</b>\n"
+        )
+        if is_custom_plan(product):
+            text += f"🧩 کانفیگ دلخواه — {custom_plan_rules_text(product)}\n"
+            continue
+        text += (
             f"⏳ مدت: {product['duration_days']} روز\n"
             f"📊 حجم: {product['volume_gb']} GB\n"
             f"💰 قیمت: {product['price']:,.0f} تومان\n"
@@ -6847,7 +8740,7 @@ async def products_report(
     )
 
 
-@dp.message(F.text == "👥 مدیریت کاربران")
+@dp.message(F.text == "👥 کاربران")
 async def user_management_start(
     message: Message,
     state: FSMContext,
@@ -7339,13 +9232,203 @@ async def buy_start(
         )
         return
 
+    fixed = [item for item in products if not is_custom_plan(item)]
+    if len(products) == 1 and len(fixed) == 1:
+        await buy_product_by_id(message, fixed[0])
+        return
+
     await message.answer(
         "🛒 محصول موردنظر را انتخاب کن:",
-        reply_markup=products_keyboard(),
+        reply_markup=products_keyboard(user_id=message.from_user.id),
+    )
+
+
+def custom_plan_rules_text(plan) -> str:
+    """A plan's limits and rates in Persian digits, for admin-facing texts."""
+    if not custom_plan_is_complete(plan):
+        return "تنظیماتش کامل نیست (حداکثر حجم، حداکثر روز یا قیمت هر گیگ ثبت نشده) و به مشتری نمایش داده نمی‌شود."
+    discount = float(plan["extra_30d_discount_percent"] or 0)
+    text = (
+        f"حجم از <b>{fa_number(plan['volume_gb'])}</b> تا <b>{fa_number(plan['max_volume_gb'])}</b> گیگ، "
+        f"هر گیگ <b>{fa_number(plan['price_per_gb'])}</b> تومان؛ "
+        f"مدت از ۱ تا <b>{fa_number(plan['max_days'])}</b> روز"
+    )
+    if discount:
+        text += f"؛ بیش از ۳۰ روز، به ازای هر ۳۰ روزِ اضافه <b>{fa_number(discount)}٪</b> تخفیف"
+    return text + "."
+
+
+def _plan_summary(plan, volume, duration_days, quote: dict) -> str:
+    """The lines under '🧩 کانفیگ دلخواه شما' on the payment screen."""
+    lines = [
+        f"📊 حجم: <b>{fa_number(volume)}</b> گیگ × {fa_number(plan['price_per_gb'])} = "
+        f"<b>{fa_number(quote['volume_price'])}</b> تومان",
+        f"⏳ مدت: <b>{fa_number(duration_days)}</b> روز",
+    ]
+    if quote["discount_amount"]:
+        lines.append(
+            f"🏷 تخفیف بیش از ۳۰ روز ({fa_number(quote['discount_percent'])}٪): "
+            f"<b>−{fa_number(quote['discount_amount'])}</b> تومان"
+        )
+    return "\n".join(lines)
+
+
+@dp.callback_query(F.data.startswith("custom_config:"))
+async def custom_config_pick(callback: CallbackQuery, state: FSMContext):
+    """'🧩 کانفیگ دلخواه' pressed: ask for the volume, in GB."""
+    raw_id = callback.data.split(":", 1)[1]
+    plan = get_product(int(raw_id)) if raw_id.isdigit() else None
+    if plan is None or not is_custom_plan(plan) or not custom_plan_is_complete(plan):
+        await callback.answer("این کانفیگ دلخواه در حال حاضر در دسترس نیست.", show_alert=True)
+        return
+    save_user(callback.from_user)
+    await state.clear()
+    await state.set_state(CustomConfigStates.waiting_volume)
+    await state.update_data(custom_plan_id=plan["id"])
+    await callback.message.answer(
+        "🧩 <b>کانفیگ دلخواه</b>\n\n"
+        f"قیمت: هر گیگ <b>{fa_number(plan['price_per_gb'])}</b> تومان\n"
+        f"حجم می‌تواند بین <b>{fa_number(plan['volume_gb'])}</b> تا <b>{fa_number(plan['max_volume_gb'])}</b> گیگ باشد.\n\n"
+        "📊 حجم موردنظر را برحسب گیگ بفرست.\n"
+        "مثال: 20",
+        reply_markup=cancel_keyboard,
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@dp.message(CustomConfigStates.waiting_volume)
+async def custom_config_volume(message: Message, state: FSMContext):
+    """The customer's volume; must be a number inside the plan's range."""
+    data = await state.get_data()
+    plan = get_product(data.get("custom_plan_id") or 0)
+    if plan is None or not custom_plan_is_complete(plan):
+        await state.clear()
+        await message.answer("این کانفیگ دیگر در دسترس نیست؛ دوباره از «🛒 خرید اشتراک» شروع کن.", reply_markup=get_main_keyboard())
+        return
+    volume = parse_number(message.text)
+    if volume is None or volume <= 0:
+        await message.answer("فقط عدد وارد کن؛ مثلاً 20", reply_markup=cancel_keyboard)
+        return
+    if volume < float(plan["volume_gb"]):
+        await message.answer(
+            f"حداقل حجم این کانفیگ {fa_number(plan['volume_gb'])} گیگ است. یک عدد برابر یا بیشتر بفرست:",
+            reply_markup=cancel_keyboard,
+        )
+        return
+    if volume > float(plan["max_volume_gb"]):
+        await message.answer(
+            f"حداکثر حجم این کانفیگ {fa_number(plan['max_volume_gb'])} گیگ است. یک عدد برابر یا کمتر بفرست:",
+            reply_markup=cancel_keyboard,
+        )
+        return
+    await state.update_data(custom_volume=volume)
+    await state.set_state(CustomConfigStates.waiting_duration)
+    discount = float(plan["extra_30d_discount_percent"] or 0)
+    await message.answer(
+        "⏳ مدت موردنظر را برحسب روز بفرست.\n"
+        f"حداقل ۱ روز و حداکثر <b>{fa_number(plan['max_days'])}</b> روز."
+        + (f"\nبیش از ۳۰ روز، به ازای هر ۳۰ روزِ اضافه <b>{fa_number(discount)}٪</b> تخفیف می‌گیری." if discount else ""),
+        reply_markup=cancel_keyboard,
+        parse_mode="HTML",
+    )
+
+
+@dp.message(CustomConfigStates.waiting_duration)
+async def custom_config_duration(message: Message, state: FSMContext):
+    """The customer's duration; then the order is priced and the payment step opens."""
+    data = await state.get_data()
+    plan = get_product(data.get("custom_plan_id") or 0)
+    volume = data.get("custom_volume")
+    if plan is None or not custom_plan_is_complete(plan) or volume is None:
+        await state.clear()
+        await message.answer("این کانفیگ دیگر در دسترس نیست؛ دوباره از «🛒 خرید اشتراک» شروع کن.", reply_markup=get_main_keyboard())
+        return
+    duration_value = parse_number(message.text)
+    if duration_value is None or duration_value <= 0 or duration_value != int(duration_value):
+        await message.answer("فقط عدد وارد کن؛ مثلاً 90", reply_markup=cancel_keyboard)
+        return
+    duration = int(duration_value)
+    if duration > int(plan["max_days"]):
+        await message.answer(
+            f"حداکثر مدت این کانفیگ {fa_number(plan['max_days'])} روز است. یک عدد برابر یا کمتر بفرست:",
+            reply_markup=cancel_keyboard,
+        )
+        return
+    try:
+        quote = custom_plan_quote(plan, volume, duration)
+    except ValueError:
+        await state.clear()
+        await message.answer("حجم یا مدت انتخاب‌شده در بازه‌ی این کانفیگ نیست؛ دوباره از «🛒 خرید اشتراک» شروع کن.", reply_markup=get_main_keyboard())
+        return
+    await state.clear()
+    order, error = create_order(
+        telegram_id=message.from_user.id,
+        product_id=plan["id"],
+        duration_days=duration,
+        volume_gb=volume,
+    )
+    if error:
+        await message.answer(error, reply_markup=get_main_keyboard())
+        return
+    # Show what the order actually is: when an identical unpaid order already
+    # existed it is returned instead, and that is the one that will be paid.
+    shown_volume, shown_days = float(order["volume_gb"]), int(order["duration_days"])
+    shown_quote = custom_plan_quote(plan, shown_volume, shown_days)
+    user = get_user(message.from_user.id)
+    balance = float(user["balance"]) if user else 0.0
+    final_price = float(order["amount"])
+    affordable = balance >= final_price
+    await message.answer(
+        "🧩 <b>کانفیگ دلخواه شما</b>\n\n"
+        f"📦 {html.escape(plan['name'])}\n"
+        f"{_plan_summary(plan, shown_volume, shown_days, shown_quote)}\n\n"
+        f"💰 مبلغ قابل پرداخت: <b>{fa_number(final_price)}</b> تومان\n"
+        f"\n👛 موجودی کیف پول شما: <b>{fa_number(balance)}</b> تومان",
+        reply_markup=buy_payment_method_keyboard(order["id"], wallet_ok=affordable),
+        parse_mode="HTML",
     )
 
 
 @dp.callback_query(F.data.startswith("buy:"))
+async def buy_product_by_id(message: Message, product):
+    """Open the payment step (shared by the product list and the single-product shortcut)."""
+    order, error = create_order(
+        telegram_id=message.from_user.id,
+        product_id=product["id"],
+    )
+
+    if error:
+        await message.answer(
+            error,
+            reply_markup=get_main_keyboard(),
+        )
+        return
+
+    user = get_user(message.from_user.id)
+    balance = float(user["balance"]) if user else 0.0
+    final_price = price_for_user(message.from_user.id, float(product["price"]))
+    affordable = balance >= final_price
+    discount_note = reseller_price_note(message.from_user.id, float(product["price"]))
+
+    await message.answer(
+        "🛍 <b>روش پرداخت را انتخاب کن</b>\n\n"
+        f"📦 محصول: "
+        f"<b>{html.escape(product['name'])}</b>\n"
+        f"⏳ مدت: "
+        f"<b>{product['duration_days']}</b> روز\n"
+        f"📊 حجم: "
+        f"<b>{product['volume_gb']} GB</b>\n"
+        f"💰 مبلغ قابل پرداخت: "
+        f"<b>{final_price:,.0f}</b> تومان\n"
+        + (f"{html.escape(discount_note)}\n" if discount_note else "")
+        + f"\n👛 موجودی کیف پول شما: "
+        f"<b>{balance:,.0f}</b> تومان",
+        reply_markup=buy_payment_method_keyboard(order["id"], wallet_ok=affordable),
+        parse_mode="HTML",
+    )
+
+
 async def buy_product_callback(
     callback: CallbackQuery,
 ):
@@ -7371,43 +9454,38 @@ async def buy_product_callback(
         )
         return
 
-    order, error = create_order(
-        telegram_id=callback.from_user.id,
-        product_id=product_id,
-    )
-
-    if error:
-        await callback.answer(
-            error,
-            show_alert=True,
-        )
-        return
-
-    user = get_user(callback.from_user.id)
-    balance = float(user["balance"]) if user else 0.0
-
-    await callback.message.answer(
-        "🛍 <b>روش پرداخت را انتخاب کن</b>\n\n"
-        f"📦 محصول: "
-        f"<b>{html.escape(product['name'])}</b>\n"
-        f"⏳ مدت: "
-        f"<b>{product['duration_days']}</b> روز\n"
-        f"📊 حجم: "
-        f"<b>{product['volume_gb']} GB</b>\n"
-        f"💰 مبلغ قابل پرداخت: "
-        f"<b>{product['price']:,.0f}</b> تومان\n\n"
-        f"👛 موجودی کیف پول شما: "
-        f"<b>{balance:,.0f}</b> تومان",
-        reply_markup=buy_payment_method_keyboard(
-            order["id"]
-        ),
-        parse_mode="HTML",
-    )
-
+    await buy_product_by_id(callback.message, product)
     await callback.answer()
 
 
+@dp.callback_query(F.data.startswith("pay_gateway:"))
+async def _dispatch_pay_gateway(callback: CallbackQuery):
+    await pay_gateway_callback(callback)
+
+
 @dp.callback_query(F.data.startswith("pay_card:"))
+async def pay_gateway_callback(callback: CallbackQuery, bot=None):
+    """User pressed a crypto/other gateway button.
+
+    The provider table exists and the admin can enable providers, but a real
+    charge needs live credentials; until one is configured this tells the
+    user the gateway is not ready instead of dying silently.
+    """
+    try:
+        _, provider_key, order_id = callback.data.split(":", 2)
+    except ValueError:
+        await callback.answer("دستور نامعتبر است.", show_alert=True)
+        return
+    provider = next((p for p in enabled_payment_providers() if p["key"] == provider_key), None)
+    if provider is None:
+        await callback.answer("این درگاه دیگر فعال نیست.", show_alert=True)
+        return
+    if not provider.get("config", {}).get("api_key"):
+        await callback.answer("این درگاه هنوز پیکربندی نشده است؛ کارت‌به‌کارت را انتخاب کن.", show_alert=True)
+        return
+    await callback.answer("درگاه انتخاب شد؛ ادامه‌ی پرداخت به‌زودی فعال می‌شود.", show_alert=True)
+
+
 async def pay_card_callback(
     callback: CallbackQuery,
 ):
@@ -7447,17 +9525,16 @@ async def pay_card_callback(
         f"📊 حجم: "
         f"<b>{order['volume_gb']} GB</b>\n"
         f"💰 مبلغ قابل پرداخت: "
-        f"<b>{order['price']:,.0f}</b> تومان\n\n"
+        f"<b>{order['amount']:,.0f}</b> تومان\n\n"
         "لطفاً مبلغ دقیق را به شماره کارت زیر "
         "کارت‌به‌کارت کن:\n\n"
         f"💳 شماره کارت:\n"
-        f"<code>{html.escape(CARD_NUMBER)}</code>\n\n"
+        f"<code>{html.escape(card_details()[0])}</code>\n\n"
         f"👤 به نام: "
-        f"<b>{html.escape(CARD_OWNER)}</b>\n\n"
+        f"<b>{html.escape(card_details()[1])}</b>\n\n"
         "بعد از انجام کارت‌به‌کارت، روی دکمه "
         "«ارسال رسید پرداخت» بزن و عکس رسید را ارسال کن.\n\n"
-        f"⏱ اگر ادمین تا {AUTO_APPROVE_MINUTES} دقیقه "
-        "رسید را بررسی نکند، سفارش خودکار تأیید می‌شود.",
+        + review_timer_text("سفارش"),
         reply_markup=payment_keyboard(
             order["id"]
         ),
@@ -7511,8 +9588,8 @@ async def pay_wallet_callback(
         if not result or not result.get("success"):
             await callback.answer((result or {}).get("message", "پرداخت انجام نشد."), show_alert=True)
             return
-        await send_product_to_user(result)
-        await callback.answer("✅ اشتراک ساخته و تحویل شد.")
+        delivered = await deliver_product_safely(result)
+        await callback.answer("✅ اشتراک ساخته و تحویل شد." if delivered else "✅ اشتراک ساخته شد؛ لینک را از «📦 اشتراک‌های من» بگیر.", show_alert=not delivered)
         return
 
     try:
@@ -7560,31 +9637,70 @@ async def free_trial_handler(
         return
 
     trial_settings = get_trial_settings()
+    panel_trial_failed = False
     if trial_settings and trial_settings["category_id"] and trial_settings["active"]:
         category = get_category_with_panel(trial_settings["category_id"])
         if category:
+            # Reserve the single trial first: the INSERT is atomic, so racing
+            # taps cannot both provision. Provisioning and delivery undo the
+            # reservation if they fail, so a broken delivery never burns it.
+            if not save_trial_claim(message.from_user.id, "reserving"):
+                await message.answer(
+                    "⛔ شما قبلاً از تست رایگان استفاده کرده‌اید.",
+                    reply_markup=get_main_keyboard(),
+                )
+                return
+            email = f"trial_{message.from_user.id}_{secrets.token_hex(3)}"
             try:
                 result = await provision_xui_subscription(
                     dict(category),
-                    email=make_client_name_for_user(message.from_user.id, f"trial{int(time.time())}", prefix="trial"),
+                    email=email,
                     days=int(trial_settings["duration_days"] or 1),
                     volume_gb=float(trial_settings["volume_gb"] or 1),
                     telegram_id=message.from_user.id,
                 )
                 links = result["links"]
-                if links:
-                    save_trial_claim(message.from_user.id, "\n".join(links))
-                    await send_subscription_to_user(
-                        message.from_user.id,
-                        title="🎁 تست رایگان شما فعال شد!",
-                        links=links,
-                        product_name="تست رایگان",
-                        duration_days=int(trial_settings["duration_days"] or 1),
-                        volume_gb=float(trial_settings["volume_gb"] or 1),
-                    )
-                    return
+                if not links:
+                    raise XUIError("پنل لینکی برنگرداند.")
+                await send_subscription_to_user(
+                    message.from_user.id,
+                    title="🎁 تست رایگان شما فعال شد!",
+                    links=links,
+                    product_name="تست رایگان",
+                    duration_days=int(trial_settings["duration_days"] or 1),
+                    volume_gb=float(trial_settings["volume_gb"] or 1),
+                )
+                connection = get_db()
+                try:
+                    connection.execute("UPDATE trial_claims SET config = ? WHERE telegram_id = ?", ("\n".join(links), message.from_user.id))
+                    connection.commit()
+                finally:
+                    connection.close()
+                return
             except Exception as error:
-                print("خطا در ساخت تست پنلی:", error)
+                # The panel client may already exist at this point (the failure can
+                # be in reading it back or delivering the link). Remember it: the
+                # fallback below must not create a second subscription, and the
+                # reservation is only released when nothing was provisioned.
+                print("خطا در ساخت تست پنلی:", error, flush=True)
+                result = locals().get("result")
+                # Undo everything so the user can simply try again: the claim
+                # is released and the just-created panel user is removed. A
+                # broken delivery must never burn the one trial a user gets,
+                # and the manual-stock fallback must not double-provision.
+                release_trial_claim(message.from_user.id)
+                panel_trial_failed = True
+                try:
+                    await remove_orphan_client(panel_client(dict(category)), email)
+                except Exception as cleanup_error:
+                    print("خطا در پاک‌سازی کاربر تست:", cleanup_error, flush=True)
+
+    if panel_trial_failed:
+        await message.answer(
+            "😔 ساخت تست رایگان در این لحظه ممکن نشد. چند لحظه بعد دوباره امتحان کن.",
+            reply_markup=get_main_keyboard(),
+        )
+        return
 
     if get_trial_stock() <= 0:
         await message.answer(
@@ -7595,7 +9711,7 @@ async def free_trial_handler(
         return
 
     try:
-        result = claim_trial(message.from_user.id)
+        result = await claim_trial(message.from_user.id)
 
     except Exception as error:
         print(
@@ -7688,7 +9804,9 @@ async def send_receipt_callback(
         "📤 <b>حالا رسید پرداخت را ارسال کن.</b>\n\n"
         "می‌توانی عکس رسید کارت‌به‌کارت را بفرستی.\n"
         "اگر عکس نداری، متن رسید شامل مبلغ، "
-        "زمان واریز و چهار رقم آخر کارت را ارسال کن.",
+        "زمان واریز و چهار رقم آخر کارت را ارسال کن.\n"
+        "برای انصراف، «❌ لغو» را بفرست.",
+        reply_markup=cancel_keyboard,
         parse_mode="HTML",
     )
 
@@ -7951,7 +10069,7 @@ async def approve_order_callback(
         """
         SELECT orders.*, products.name AS product_name, products.category_id,
                products.price, products.duration_days, products.volume_gb,
-               xui_panels.base_url, xui_panels.api_token,
+               xui_panels.base_url, xui_panels.api_token, xui_panels.panel_type,
                xui_panels.subscription_url, categories.inbound_ids
         FROM orders JOIN products ON products.id = orders.product_id
         LEFT JOIN categories ON categories.id = products.category_id
@@ -8164,7 +10282,7 @@ async def subscription_traffic_callback(callback: CallbackQuery):
     order = connection.execute(
         """
         SELECT orders.*, products.name AS product_name, products.category_id,
-               xui_panels.base_url, xui_panels.api_token,
+               xui_panels.base_url, xui_panels.api_token, xui_panels.panel_type,
                xui_panels.subscription_url
         FROM orders JOIN products ON products.id = orders.product_id
         LEFT JOIN categories ON categories.id = products.category_id
@@ -8181,7 +10299,7 @@ async def subscription_traffic_callback(callback: CallbackQuery):
         await callback.answer("برای این اشتراک اطلاعات مصرف پنل در دسترس نیست.", show_alert=True)
         return
     try:
-        traffic = await XUIClient(order).get_traffic(order["xui_email"])
+        traffic = await panel_client(order).get_traffic(order["xui_email"])
     except XUIError as error:
         await callback.answer(str(error), show_alert=True)
         return
@@ -8309,22 +10427,49 @@ async def tutorial_client_callback(
     await callback.answer()
 
 
+@dp.message(F.text == HOME_BUTTONS["panel-reseller"])
+async def reseller_panel_handler(message: Message):
+    """'پنل نمایندگی': an admin-authored text plus the support contact."""
+    save_user(message.from_user)
+    text = reseller_panel_text()
+    support_label = support_identity()
+    if support_label:
+        link = f"https://t.me/{support_label.lstrip('@')}"
+        text += f'\n<a href="{html.escape(link)}">{html.escape(support_label)}</a>'
+    await message.answer(
+        text,
+        reply_markup=get_main_keyboard(),
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+    )
+
+
+def support_identity() -> str:
+    """The identity behind the support button, read live from the env."""
+    username = os.getenv("SUPPORT_USERNAME", "").strip()
+    support_id = os.getenv("SUPPORT_ID", "").strip()
+    return username or support_id
+
+
 @dp.message(F.text == "🆘 پشتیبانی")
 async def support_handler(
     message: Message,
 ):
-    if SUPPORT_USERNAME:
+    support_label = support_identity()
+    if support_label:
+        link = f"https://t.me/{support_label.lstrip('@')}"
         await message.answer(
             "🆘 <b>پشتیبانی</b>\n\n"
-            "برای ارتباط با پشتیبانی روی آیدی زیر بزن:\n"
-            f"{html.escape(SUPPORT_USERNAME)}",
+            "برای پشتیبانی به این پیام مستقیم بده:\n"
+            f'<a href="{html.escape(link)}">{html.escape(support_label)}</a>',
             reply_markup=get_main_keyboard(),
             parse_mode="HTML",
+            disable_web_page_preview=True,
         )
         return
 
     await message.answer(
-        "🆘 برای پشتیبانی، پیام خود را همین‌جا ارسال کن.",
+        "🆘 پشتیبانی هنوز تنظیم نشده است؛ بعداً دوباره امتحان کن.",
         reply_markup=get_main_keyboard(),
     )
 
@@ -8435,13 +10580,12 @@ async def receive_topup_amount(
         "لطفاً مبلغ دقیق را به شماره کارت زیر "
         "کارت‌به‌کارت کن:\n\n"
         f"💳 شماره کارت:\n"
-        f"<code>{html.escape(CARD_NUMBER)}</code>\n\n"
+        f"<code>{html.escape(card_details()[0])}</code>\n\n"
         f"👤 به نام: "
-        f"<b>{html.escape(CARD_OWNER)}</b>\n\n"
+        f"<b>{html.escape(card_details()[1])}</b>\n\n"
         "بعد از انجام کارت‌به‌کارت، روی دکمه "
         "«ارسال رسید پرداخت» بزن و عکس رسید را ارسال کن.\n\n"
-        f"⏱ اگر ادمین تا {AUTO_APPROVE_MINUTES} دقیقه "
-        "رسید را بررسی نکند، شارژ خودکار تأیید می‌شود.",
+        + review_timer_text("شارژ"),
         reply_markup=topup_payment_keyboard(
             topup["id"]
         ),
@@ -8489,7 +10633,9 @@ async def send_topup_receipt_callback(
         "📤 <b>حالا رسید پرداخت را ارسال کن.</b>\n\n"
         "می‌توانی عکس رسید کارت‌به‌کارت را بفرستی.\n"
         "اگر عکس نداری، متن رسید شامل مبلغ، "
-        "زمان واریز و چهار رقم آخر کارت را ارسال کن.",
+        "زمان واریز و چهار رقم آخر کارت را ارسال کن.\n"
+        "برای انصراف، «❌ لغو» را بفرست.",
+        reply_markup=cancel_keyboard,
         parse_mode="HTML",
     )
 
@@ -8583,7 +10729,7 @@ async def send_topup_to_admins(topup_id: int):
         f"<code>{topup['expires_at']}</code>"
     )
 
-    for admin_id in ADMIN_IDS:
+    for admin_id in admin_ids_for_notifications():
         try:
             if (
                 topup["proof_type"] == "photo"
@@ -8918,6 +11064,33 @@ async def reject_topup_callback(
     await callback.answer("رد شد.")
 
 
+def ensure_port_is_free(host: str, port: int) -> None:
+    """Fail with a clear message before uvicorn does.
+
+    uvicorn reacts to a bind failure with SystemExit, which is a BaseException:
+    it bypasses every `except Exception` and kills the process with code 3,
+    so a supervisor restarts it in a loop with no explanation.
+    """
+    family = socket.AF_INET6 if ":" in (host or "") else socket.AF_INET
+    target = host or ("::" if family == socket.AF_INET6 else "0.0.0.0")
+    try:
+        addrinfo = socket.getaddrinfo(None if target in ("0.0.0.0", "::") else target, port, family, socket.SOCK_STREAM)
+    except socket.gaierror as error:
+        raise RuntimeError(f"آدرس وب‌پنل ({host}) معتبر نیست: {error}") from error
+    for family, kind, proto, _canonname, address in addrinfo:
+        probe = socket.socket(family, kind, proto)
+        try:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind(address)
+        except OSError as error:
+            raise RuntimeError(
+                f"پنل وب روی {target}:{port} بالا نیامد؛ این پورت اشغال است یا قابل استفاده نیست ({error.strerror or error}). "
+                "WEB_PORT را در .env عوض کن یا برنامه‌ای که این پورت را گرفته ببند."
+            ) from error
+        finally:
+            probe.close()
+
+
 async def main():
     if not bot:
         raise RuntimeError("BOT_TOKEN is required when starting the Telegram bot.")
@@ -8944,50 +11117,28 @@ async def main():
             port=int(os.getenv("WEB_PORT", "8090")),
             log_level="info",
         )
+        ensure_port_is_free(web_config.host, web_config.port)
         web_server = uvicorn.Server(web_config)
         web_task = asyncio.create_task(web_server.serve())
 
     try:
         # اجرای محلی با polling با webhook هم‌زمان نمی‌شود.
         # webhook قبلی را پاک می‌کنیم و پیام‌های معوقه را نگه می‌داریم.
+        await set_bot_commands(bot)
         webhook_ready = await delete_webhook_with_retry(bot, attempts=3, base_delay=2)
         if webhook_ready:
-            print("Telegram webhook cleared.")
+            print("Telegram webhook cleared.", flush=True)
         else:
-            print("Telegram is currently unreachable; polling will continue and retry.")
-        print("Bot started...")
+            print("Telegram is currently unreachable; polling will continue and retry.", flush=True)
+        print("Bot started...", flush=True)
 
-        # اطلاع‌رسانی خودکار نصب/راه‌اندازی موفق به سوپرادمین‌ها.
-        # فقط یک‌بار در هر استارتاپ ارسال می‌شود و مقادیر حساس را شامل نمی‌شود.
-        async def notify_admins_startup():
-            try:
-                me = await bot.get_me()
-            except Exception as error:
-                print("خطا در دریافت اطلاعات ربات:", error)
-                return
-            web_port = os.getenv("WEB_PORT", "8090")
-            # آدرس پنل: روی Railway دامنهٔ عمومی، در غیر این صورت IP سرور.
-            panel_address = detect_panel_address()
-            message = (
-                "✅ <b>نصب و راه‌اندازی با موفقیت انجام شد</b>\n\n"
-                f"🤖 ربات: @{html.escape(me.username or '')}\n"
-                f"📡 وضعیت ربات: <b>فعال</b>\n"
-                f"🌐 آدرس وب‌پنل: <code>{html.escape(panel_address)}</code>\n\n"
-                "🛠 پنل مدیریت ترمینال:\n"
-                "<code>sudo aval-bot-menu</code>\n\n"
-                "⚙️ تنظیمات از داخل وب‌پنل در بخش «کنترل Bot و تنظیمات» قابل تغییر است."
-            )
-            for admin_id in ADMIN_IDS:
-                try:
-                    await bot.send_message(admin_id, message, parse_mode="HTML")
-                except Exception as error:
-                    print("خطا در ارسال پیام نصب به ادمین:", error)
-
-        asyncio.create_task(notify_admins_startup())
+        # اطلاع‌رسانی راه‌اندازی موفق به سوپرادمین‌ها (مقادیر حساس را شامل نمی‌شود).
+        asyncio.create_task(notify_admins_startup(bot))
 
         await dp.start_polling(bot)
 
     finally:
+        await close_panel_clients()
         if web_server:
             web_server.should_exit = True
         if web_task:

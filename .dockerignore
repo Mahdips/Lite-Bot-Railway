@@ -1,32 +1,30 @@
-# Railway deployment package — excludes everything the server install needs
-# (install.sh, terminal menu, systemd helper) since Railway has no systemd.
-
-__pycache__/
-*.py[cod]
-.pytest_cache/
-
-# Local secrets and state — never build into the image
+# Never ship secrets or runtime state into the image.
 .env
 .env.*
 !.env.example
-bot.db
 *.db
 *.db-shm
 *.db-wal
-backups/
 *.log
-
-# VPS-only artifacts
-install.sh
-aval-bot-menu.sh
+backups/
 AVAL_Bot_upload/
-AVAL_Bot_v1.1/
-AVAL_Bot_v1.1.zip
-run.bat
-smoke_schema.db
-NUL
 
-.vscode/
-.idea/
-.DS_Store
-Thumbs.db
+# Not needed to run the bot; keeps the image small and builds fast.
+.git
+.gitignore
+.github
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+tests/
+docs/
+*.md
+!requirements.txt
+
+# Local install helpers are for a Linux server with systemd, not a container.
+install.sh
+litebot-menu.sh
+start.sh
